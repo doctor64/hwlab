@@ -357,3 +357,128 @@ func TestCaptureStopSkipsPendingSteps(t *testing.T) {
 		t.Fatalf("a step ran after capture_stop: %v", evs)
 	}
 }
+
+// A long target_op does not hold the request open: after `wait` it answers
+// state=running with a job id, the call goes on, and job_status collects the
+// result (a full flash backup over MCP took longer than the client's limit).
+func TestTargetOpReturnsEarlyAndJobStatusCollectsTheResult(t *testing.T) {
+	cs := connect(t)
+	op := map[string]any{"plugin": "fake", "device": "debug0", "op": "flash-read", "args": map[string]any{"delay_ms": 1500}, "wait": "0s"}
+	res, out := call(t, cs, "target_op", op)
+	if res.IsError || out["state"] != "running" || out["result"] != nil {
+		t.Fatalf("target_op: %+v %v", res.Content, out)
+	}
+	id, _ := out["job_id"].(string)
+	if id == "" || !strings.Contains(out["next"].(string), "job_status") {
+		t.Fatalf("no job id or hint: %v", out)
+	}
+	_, all := call(t, cs, "job_status", nil)
+	if l, _ := all["jobs"].([]any); len(l) != 1 || l[0].(map[string]any)["state"] != "running" {
+		t.Fatalf("job list: %v", all)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		res, st := call(t, cs, "job_status", map[string]any{"job": id})
+		if res.IsError {
+			t.Fatalf("job_status: %+v", res.Content)
+		}
+		j := st["job"].(map[string]any)
+		if j["state"] == "finished" {
+			r, _ := j["result"].(map[string]any)
+			if r == nil || r["plugin"] != "fake" || r["result"].(map[string]any)["waited_ms"] != 1500.0 || j["error"] != nil {
+				t.Fatalf("finished without the result: %v", j)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the job never finished: %v", j)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if res, _ := call(t, cs, "job_status", map[string]any{"job": "job-999"}); !res.IsError {
+		t.Error("an unknown job must be an error")
+	}
+	// A call that finishes within the default wait answers as before.
+	delete(op, "wait")
+	res, out = call(t, cs, "device_invoke", map[string]any{"plugin": "fake", "device": "debug0", "capability": "FlashProgramming", "method": "read", "args": map[string]any{"delay_ms": 10}})
+	if res.IsError || out["result"].(map[string]any)["waited_ms"] != 10.0 || out["job_id"] != nil {
+		t.Fatalf("short call: %v", out)
+	}
+	if _, all := call(t, cs, "job_status", nil); len(all["jobs"].([]any)) != 1 {
+		t.Fatalf("a call answered directly is not a job: %v", all)
+	}
+	op["wait"] = "2h"
+	if res, _ := call(t, cs, "target_op", op); !res.IsError {
+		t.Error("a wait above the maximum must be refused")
+	}
+}
+
+// Cancelling device_invoke while it waits cancels the call (only an expired
+// wait leaves it running).
+func TestDeviceInvokeCancelStopsTheCall(t *testing.T) {
+	cs := connect(t)
+	call(t, cs, "device_list", nil) // launch the plugin before the timed call
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	args := map[string]any{"plugin": "fake", "device": "debug0", "capability": "FlashProgramming", "method": "read", "args": map[string]any{"delay_ms": 10000}, "wait": "30s"}
+	if _, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: "device_invoke", Arguments: args}); err == nil {
+		t.Fatal("a cancelled call returned a result")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, all := call(t, cs, "job_status", nil)
+		if len(all["jobs"].([]any)) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the cancelled call went on: %v", all)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A call to a device that a background job still uses is refused as BUSY
+// (naming the job) instead of re-opening the device under it: plugins keep
+// one session per device, so a second open or close would end the job's.
+func TestOverlappingCallsOnABusyDeviceAreRefused(t *testing.T) {
+	cs := connect(t)
+	// The wait lets the job reach the device before the next calls.
+	slow := map[string]any{"plugin": "fake", "device": "debug0", "op": "flash-read", "args": map[string]any{"delay_ms": 2000}, "wait": "500ms"}
+	_, out := call(t, cs, "target_op", slow)
+	id, _ := out["job_id"].(string)
+	if id == "" {
+		t.Fatalf("no job: %v", out)
+	}
+	busy := func(name string, args map[string]any) {
+		t.Helper()
+		res, out := call(t, cs, name, args)
+		e, _ := out["error"].(map[string]any)
+		if !res.IsError || e["code"] != "BUSY" || !strings.Contains(e["message"].(string), id) {
+			t.Fatalf("%s on the busy device: %v", name, out)
+		}
+	}
+	busy("target_op", map[string]any{"plugin": "fake", "device": "debug0", "op": "flash-read"})
+	busy("device_invoke", map[string]any{"plugin": "fake", "device": "debug0", "capability": "FlashProgramming", "method": "read"})
+	// Another device of the same plugin is not held.
+	if res, out := call(t, cs, "target_op", map[string]any{"plugin": "fake", "device": "power0", "op": "flash-read"}); res.IsError {
+		t.Fatalf("another device: %v", out)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		_, st := call(t, cs, "job_status", map[string]any{"job": id})
+		j := st["job"].(map[string]any)
+		if j["state"] == "finished" {
+			if j["error"] != nil || j["result"].(map[string]any)["result"].(map[string]any)["waited_ms"] != 2000.0 {
+				t.Fatalf("the job was disturbed: %v", j)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the job never finished: %v", j)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if res, out := call(t, cs, "target_op", map[string]any{"plugin": "fake", "device": "debug0", "op": "flash-read"}); res.IsError {
+		t.Fatalf("the device stayed busy after the job: %v", out)
+	}
+}
