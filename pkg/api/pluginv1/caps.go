@@ -20,6 +20,11 @@ const (
 	CapPowerMeasurement   = "PowerMeasurement"
 	CapVoltageMeasurement = "VoltageMeasurement"
 	CapPowerSource        = "PowerSource"
+	// CapPowerSwitch switches a target's supply on/off or power-cycles it
+	// (ADR 0033): a USB hub port, a PSU output, a relay. Switching methods
+	// must be DANGER_CONFIRM, opt-in by a dangerous config key and report
+	// whether the rail state was verified.
+	CapPowerSwitch = "PowerSwitch"
 
 	CapDigitalCapture = "DigitalCapture"
 	CapAnalogCapture  = "AnalogCapture"
@@ -57,6 +62,16 @@ const (
 	CapSerialTransport = "SerialTransport"
 	CapCANTransport    = "CANTransport"
 	CapModbus          = "Modbus"
+)
+
+// Arguments only the core sets. ArgCorePrefix names are refused in every
+// caller-supplied argument map (invoke, target_op, experiment steps), so a
+// plugin can rely on them. ArgCoreChecked carries the name of the core
+// operation that ran its checks before calling a method that must not be
+// called on its own (PowerSwitch.power_cycle of a USB hub: usb-power-cycle).
+const (
+	ArgCorePrefix  = "hwlab_core_"
+	ArgCoreChecked = ArgCorePrefix + "checked"
 )
 
 // Well-known event types (Event.type). Derived from the payload case when the
