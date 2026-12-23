@@ -1283,6 +1283,54 @@ inside `$HWLAB_HOME/artifacts`, `confirm: true` for program/reset) or
 `device_invoke` (`FlashProgramming.*`); long backups and programs continue as
 jobs (`job_status`) and a second call on the same port is refused as BUSY.
 
+### Standalone tool on a gateway (`jn516x-tool`)
+
+`cmd/jn516x-tool` backs up, verifies and restores a JN516x without the hwlab
+core, on the device the chip sits in, such as the OpenLumi gateways
+(Xiaomi DGNWG05LM, Aqara ZHWG11LM) ([ADR 0046](adr/0046-jn516x-standalone-tool.md)).
+Build: `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath
+-ldflags='-s -w' ./cmd/jn516x-tool`.
+
+```sh
+jn516x-tool info                      # chip, MACs, read protection, EEPROM access, application (boot header or none)
+jn516x-tool backup /tmp/jn-backup     # flash x2 + EEPROM x2, manifest, SHA256SUMS; exit 3: read protected
+jn516x-tool check /tmp/jn-backup      # offline, no root: the files against the manifest
+jn516x-tool verify /tmp/jn-backup     # optional: the chip again (may differ: the firmware ran)
+jn516x-tool restore --confirm-restore 00:15:8D:... /tmp/jn-backup   # not in the read-only build
+jn516x-tool flash --backup /tmp/jn-backup --sha256 HEX IMAGE.bin  # digest + header + board check, EEPROM erased, version probe; not read-only
+jn516x-tool info --image IMAGE.bin --sha256 HEX  # application: none / invalid / the image verified, interrupted or corrupt / another one
+jn516x-tool flash --backup /tmp/jn-backup --retry --sha256 HEX IMAGE.bin  # after an interrupted flash of this image
+```
+
+`--retry` goes on over no application, an invalid one, or this image
+interrupted: its first block (the boot header's, written last) torn after
+any of its 128 bytes with every higher block the image's, or bytes still
+erased under its complete header. It refuses the image already verified,
+another complete application, and this image's header over different
+programmed bytes (a failed write cannot be told from another application
+with the same header and length): restore the verified backup first, then
+flash.
+
+Defaults: `--port /dev/ttymxc1`, `--entry openlumi` (GPIO 40 MISO, GPIO 41
+RESET, as OpenLumi's `jnflash`; `manual` elsewhere), `--baud 1000000`
+(switched once after the chip answers at 38400 Bd), `--extension
+/usr/share/iot/FlashProgrammerExtension_JN5169.bin` (installed by OpenLumi's
+`jntools`; without it the backup fails unless `--eeprom off`; only that
+file, sha256 `3a703b62…`, is run, another only with `--any-extension`, not in
+the read-only build). Hardware commands need root. It refuses a port another
+process holds, and fails closed when it cannot tell. Exit status: 0 ok, 1
+error, 2 usage, 3 read protected, 4 verify difference, 5 the chip not
+returned to its application (takes precedence; `info` again or a power
+cycle). The read-only build (`-tags jn516x_readonly`) has no restore or other write. The backups are the plugin's format, restorable with
+`FlashProgramming.restore` too; they hold the network key and frame
+counters. `cmd/jn516x-tool/openlumi-backup.sh` (BusyBox ash) is the testers'
+wrapper on OpenLumi: it checks the tool against the kit's `SHA256SUMS`, stops
+the procd services that hold `/dev/ttymxc1` (and running `zigbee2mqtt`,
+`zesp32`), refuses a holder that is no service, runs `info`, `backup` and
+`check`, starts exactly the stopped services again on every exit (also
+Ctrl-C, TERM and a dropped SSH session) and writes a report without keys.
+**Status: simulator only; not run on a gateway.**
+
 ## USB hub port power (`usbhub`)
 
 Per-port power switching of USB hubs through uhubctl

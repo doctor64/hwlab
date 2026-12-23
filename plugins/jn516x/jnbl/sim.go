@@ -42,6 +42,13 @@ type Sim struct {
 	// IndexProtected refuses index-sector and flash reads (code read
 	// protection level 1); erase and program still work.
 	IndexProtected bool
+	// IndexSilent leaves index-sector reads unanswered (a link failure).
+	IndexSilent bool
+	// IndexStatus, when not OK, answers index-sector reads with this status.
+	IndexStatus byte
+	// OnCommand, when set, sees every request type before it is handled
+	// (called with the simulator locked: it must not call it).
+	OnCommand func(typ byte)
 	// Ext is the extension the simulated chip accepts when RAM holds its text.
 	Ext *Extension
 
@@ -95,6 +102,16 @@ func SimImage(n int) []byte {
 	copy(b[4:], BootMagic)
 	for i := 16 + 4; i < len(b); i++ {
 		b[i] = byte(i*13 + i>>9)
+	}
+	if n >= 0x40 {
+		// A complete application by its header (CheckApplication): the
+		// length, 8 bytes of data at the end, both entries after the header.
+		d := b[4:]
+		binary.BigEndian.PutUint32(d[0x20:], uint32(n))
+		binary.BigEndian.PutUint32(d[0x24:], FlashBase+uint32(n)-8)
+		binary.BigEndian.PutUint32(d[0x28:], 0x0200<<16|2)
+		binary.BigEndian.PutUint32(d[0x30:], FlashBase+0x38)
+		binary.BigEndian.PutUint32(d[0x34:], FlashBase+0x3C)
 	}
 	return b
 }
@@ -283,6 +300,9 @@ func (s *Sim) handle(msg []byte) {
 	}
 	typ, p := msg[1], msg[2:len(msg)-1]
 	s.Commands[typ]++
+	if s.OnCommand != nil {
+		s.OnCommand(typ)
+	}
 	addr := func() uint32 { return binary.LittleEndian.Uint32(p) }
 	ext := s.mode == simExtension
 	switch typ {
@@ -313,6 +333,13 @@ func (s *Sim) handle(msg []byte) {
 		s.flash(typ, p)
 	case MsgRAMRead:
 		a, n := addr(), int(p[4])
+		if s.IndexSilent && a >= IndexSectorBase && a < IndexSectorBase+0x800 {
+			return
+		}
+		if s.IndexStatus != StatusOK && a >= IndexSectorBase && a < IndexSectorBase+0x800 {
+			s.reply(typ, s.IndexStatus, nil)
+			return
+		}
 		if s.IndexProtected && a >= IndexSectorBase && a < IndexSectorBase+0x800 {
 			s.reply(typ, StatusAuthError, nil)
 			return

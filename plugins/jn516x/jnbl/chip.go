@@ -27,6 +27,7 @@ const (
 // RAM_READ at 0x01001000 + page<<8 + word<<4).
 const (
 	RAMBase              = 0x04000000
+	FlashBase            = 0x00080000 // where the application is linked
 	IndexSectorBase      = 0x01001000
 	AddrIP2111Config     = 0x01001400 // page 4 word 0
 	AddrATESettings      = 0x01001500 // page 5 word 0: flash/RAM size
@@ -196,7 +197,14 @@ func Identify(c *Client, timeout time.Duration) (*Chip, error) {
 	if ch.Part == PartJN5168 {
 		flashCode = 7
 	}
-	if b, err := c.ReadChunk(SpaceRAM, AddrATESettings, 16); err == nil {
+	// A bootloader that refuses an index-sector read (a status answer) is
+	// protecting it; a read that got no valid answer is a link failure and
+	// ends the identification: it must never pass for read protection.
+	b, err := c.ReadChunk(SpaceRAM, AddrATESettings, 16)
+	if err != nil && !refused(err) {
+		return nil, fmt.Errorf("read the ATE settings: %w", err)
+	}
+	if err == nil {
 		ch.ATE, ch.ATEReadable = vote(b), true
 		if ch.Part == PartJN5168 {
 			flashCode = ch.ATE & 0x07
@@ -220,6 +228,8 @@ func Identify(c *Client, timeout time.Duration) (*Chip, error) {
 	ch.Settings = DecodeSettings(0xFFFFFFFF)
 	if b, err := c.ReadChunk(SpaceRAM, AddrCustomerSettings, 16); err == nil {
 		ch.Settings = DecodeSettings(vote(b))
+	} else if !refused(err) {
+		return nil, fmt.Errorf("read the customer settings: %w", err)
 	} else if !ch.ATEReadable {
 		ch.Settings.CRP = CRPReadProtected
 	}
@@ -233,7 +243,7 @@ func Identify(c *Client, timeout time.Duration) (*Chip, error) {
 	}{{AddrCustomerMAC, &ch.CustomerMAC}, {AddrFactoryMAC, &ch.FactoryMAC}} {
 		b, err := c.ReadChunk(SpaceRAM, m.addr, 8)
 		if err != nil {
-			if !ch.ATEReadable {
+			if !ch.ATEReadable && refused(err) {
 				ch.MACReadable = false
 				continue
 			}
@@ -258,6 +268,14 @@ func Identify(c *Client, timeout time.Duration) (*Chip, error) {
 		ch.Writable = true
 	}
 	return ch, nil
+}
+
+// refused reports a request the bootloader refused with the status of
+// code read protection (authentication error). Any other failure, no or a
+// corrupt answer, or another status, is not taken for protection.
+func refused(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.Status == StatusAuthError
 }
 
 // BootMagic is the boot image record at the start of a JN516x flash image.
@@ -291,6 +309,32 @@ func ParseHeader(d []byte) (Header, error) {
 		Wake: be(0x30), Reset: be(0x34)}, nil
 }
 
+// CheckApplication checks a flash image (without the .bin prefix) against
+// its own header (JN5169 AppBuildStart.ld): the flash image length at 0x20
+// must be the image's length, the data section's initial values (flash
+// address at 0x24, length in words at 0x2A) must lie inside it, and so must
+// both entry points (0x30, 0x34). A truncated or padded image fails.
+func CheckApplication(d []byte) error {
+	if len(d) < 0x38 || !bytes.Equal(d[:12], BootMagic) {
+		return errors.New("no JN516x boot image header")
+	}
+	be := func(o int) uint32 { return binary.BigEndian.Uint32(d[o:]) }
+	n := uint32(len(d))
+	if l := be(0x20); l != n {
+		return fmt.Errorf("the image is incomplete or padded: %d bytes, its header says %d", n, l)
+	}
+	ds, dl := be(0x24), (be(0x28)&0xFFFF)*4
+	if ds < FlashBase+0x38 || ds-FlashBase > n || dl > n-(ds-FlashBase) {
+		return fmt.Errorf("the image's data section (0x%08X, %d bytes) is not inside its %d bytes", ds, dl, n)
+	}
+	for _, e := range []uint32{be(0x30), be(0x34)} {
+		if e < FlashBase+0x38 || e-FlashBase >= n {
+			return fmt.Errorf("the image's entry point 0x%08X is not inside its %d bytes", e, n)
+		}
+	}
+	return nil
+}
+
 // ParseImage recognises an NXP .bin (4-byte firmware id, then the boot image
 // record) or a raw flash image starting with the boot image record. raw=true
 // accepts any bytes as a raw flash image.
@@ -311,6 +355,9 @@ type Extension struct {
 	Header
 	FirmwareID uint32
 	Text       []byte
+	// Padded is how many bytes of the last text word the file lacks (filled
+	// with zero; see ParseExtension).
+	Padded int
 }
 
 // ParseExtension checks an NXP flash programmer extension (.bin with prefix)
@@ -325,16 +372,27 @@ func ParseExtension(b []byte, ramBytes int) (*Extension, error) {
 		return nil, err
 	}
 	end := uint32(RAMBase + ramBytes)
-	if h.TextLen == 0 || 0x38+int(h.TextLen) > len(im.Data) {
+	// NXP's JN5169 extension as distributed (2,871 bytes) lacks the last
+	// byte of its final text word. NXP's programmer checks only that the
+	// text is not longer than the whole file and sends the declared length
+	// (jennicCommon Firmware.c ePRG_FwGetInfo, programmer.c
+	// ePRG_MemoryLoadExecute), so that byte is whatever follows the file in
+	// its memory. Exactly that is accepted: a partial final word, padded
+	// with zero; anything shorter is refused.
+	missing := 0x38 + int(h.TextLen) - len(im.Data)
+	if h.TextLen == 0 || missing > 3 {
 		return nil, fmt.Errorf("extension text of %d bytes does not fit the %d-byte file", h.TextLen, len(b))
 	}
+	missing = max(missing, 0)
 	if h.TextStart < RAMBase || h.TextStart+h.TextLen > end || h.BSSStart < RAMBase || h.BSSStart+h.BSSLen > end {
 		return nil, fmt.Errorf("extension sections 0x%08X+%d / 0x%08X+%d are outside the %d KiB RAM", h.TextStart, h.TextLen, h.BSSStart, h.BSSLen, ramBytes>>10)
 	}
 	if h.Reset < h.TextStart || h.Reset >= h.TextStart+h.TextLen {
 		return nil, fmt.Errorf("extension entry 0x%08X is outside its text 0x%08X+%d", h.Reset, h.TextStart, h.TextLen)
 	}
-	return &Extension{Header: h, FirmwareID: im.FirmwareID, Text: im.Data[0x38 : 0x38+h.TextLen]}, nil
+	text := make([]byte, h.TextLen)
+	copy(text, im.Data[0x38:])
+	return &Extension{Header: h, FirmwareID: im.FirmwareID, Text: text, Padded: missing}, nil
 }
 
 // PartByte is the low byte of a firmware id (the chip part code).
