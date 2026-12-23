@@ -13,27 +13,37 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/faronov/hwlab/internal/scpi"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/pkg/pluginsdk"
 )
 
-// StreamAnalog is the stream id of every waveform event.
+// StreamAnalog is the base stream id of waveform events. Each channel uses its
+// own stream (analog-ch1, analog-ch2, ...) so that sequential transfers are not
+// merged into one signal.
 const StreamAnalog = "analog"
+
+func analogStreamID(ch int) string { return fmt.Sprintf("%s-ch%d", StreamAnalog, ch) }
 
 const (
 	pollEvery      = 50 * time.Millisecond
 	maxChunk       = 50_000 // samples per analog event
 	defaultTrigger = 10 * time.Second
 	emitTimeout    = 5 * time.Second
+	// restoreTimeout bounds how long the deferred acquisition-mode restore
+	// waits for the operation lock when the capture context is already done.
+	restoreTimeout = 10 * time.Second
 )
 
 // capSettings are the capture-level settings.
 type capSettings struct {
-	channels   []int
-	trigger    string // "none" reads what the instrument holds; "single" arms and waits
-	trigWait   time.Duration
-	screenshot bool
-	waveform   bool
+	channels     []int
+	trigger      string // "none" reads what the instrument holds; "single" arms and waits
+	trigWait     time.Duration
+	screenshot   bool
+	waveform     bool
+	acquireMode  string // "" leaves the instrument's mode alone; "sample" or "average"
+	averageCount int    // 0 uses the profile default (16) in average mode
 }
 
 func parseCapture(cfg map[string]any, nch int) (capSettings, error) {
@@ -88,6 +98,28 @@ func parseCapture(cfg map[string]any, nch int) (capSettings, error) {
 	} else if b != nil {
 		cs.waveform = *b
 	}
+	if m, err := optString(cfg, "acquire_mode"); err != nil {
+		return cs, err
+	} else if m != "" {
+		if m != "sample" && m != "average" {
+			return cs, fmt.Errorf("acquire_mode %q: want sample or average", m)
+		}
+		cs.acquireMode = m
+	}
+	if v, ok, err := optNumber(cfg, "average_count"); err != nil {
+		return cs, err
+	} else if ok {
+		if cs.acquireMode != "average" {
+			return cs, errors.New("average_count needs acquire_mode: average")
+		}
+		if v != math.Trunc(v) || v < 2 || v > 512 {
+			return cs, fmt.Errorf("average_count %v: want an integer 2..512", v)
+		}
+		if n := int(v); n&(n-1) != 0 {
+			return cs, fmt.Errorf("average_count %v: want a power of two", v)
+		}
+		cs.averageCount = int(v)
+	}
 	if !cs.waveform && !cs.screenshot {
 		return cs, errors.New("nothing to capture: waveform and screenshot are both off")
 	}
@@ -113,15 +145,11 @@ type capture struct {
 	events    uint64
 	samples   uint64
 	refMode   string
-	waited    time.Duration
-	rttMax    time.Duration
 }
 
 func (c *capture) fail(err error) {
 	c.mu.Lock()
-	if c.err == nil {
-		c.err = err
-	}
+	c.err = errors.Join(c.err, err)
 	c.mu.Unlock()
 }
 
@@ -136,7 +164,7 @@ func (p *Plugin) StartCapture(ctx context.Context, req pluginsdk.CaptureRequest,
 		return nil, nil, e
 	}
 	if d.scope.P.Scopeless() {
-		return fail(status.Errorf(codes.FailedPrecondition, "%s has no oscilloscope profile (%s): captures need rigol or siglent semantics", req.DeviceID, d.scope.P.ID))
+		return fail(status.Errorf(codes.FailedPrecondition, "%s has no oscilloscope profile (%s): captures need a rigol, siglent or tektronix profile", req.DeviceID, d.scope.P.ID))
 	}
 	cs, err := parseCapture(req.Config, d.scope.Channels)
 	if err != nil {
@@ -160,13 +188,23 @@ func (p *Plugin) StartCapture(ctx context.Context, req pluginsdk.CaptureRequest,
 
 	go c.run(ctx)
 
-	attrs := map[string]string{"profile": d.scope.P.ID, "profile_validated": fmt.Sprint(d.scope.P.Validated), "unit": "V"}
+	attrs := map[string]string{"profile": d.scope.P.ID, "profile_validated": fmt.Sprint(d.scope.P.Validated && !c.synth), "unit": "V"}
+	if d.scope.P.WaveformBits != 0 {
+		attrs["waveform_bits"] = fmt.Sprint(d.scope.P.WaveformBits)
+	}
 	if c.synth {
 		attrs["synthetic"] = "true"
 	}
 	streams := []*pluginv1.StreamInfo{}
 	if cs.waveform {
-		streams = append(streams, &pluginv1.StreamInfo{StreamId: StreamAnalog, Kind: "analog", Attributes: attrs})
+		for _, ch := range cs.channels {
+			attrsForChannel := map[string]string{}
+			for k, v := range attrs {
+				attrsForChannel[k] = v
+			}
+			attrsForChannel["channel"] = fmt.Sprintf("CH%d", ch)
+			streams = append(streams, &pluginv1.StreamInfo{StreamId: analogStreamID(ch), Kind: "analog", Attributes: attrsForChannel})
+		}
 	}
 	return c, &pluginsdk.CaptureStart{Streams: streams}, nil
 }
@@ -184,19 +222,69 @@ func (c *capture) run(ctx context.Context) {
 	sc := c.dev.scope
 	ref := c.req.Clock.Now()
 	c.refMode = "read"
-	if c.cs.trigger == "single" {
-		t0 := time.Now()
-		if _, err := sc.Acquire("single"); err != nil {
-			c.fail(fmt.Errorf("arm: %w", err))
-			return
+	if c.cs.acquireMode != "" {
+		var (
+			origRaw    string
+			restoreAvg int
+			haveOrig   bool
+		)
+		err := c.withOp(ctx, func() error {
+			_, raw, origAvg, err := sc.Acquisition()
+			if err != nil {
+				return fmt.Errorf("acquisition: %w", err)
+			}
+			if !scpi.ValidSCPIKeyword(raw) {
+				return fmt.Errorf("acquisition: the scope's current mode %q cannot be restored; leave acquire_mode unset", raw)
+			}
+			origRaw, haveOrig = raw, true
+			if c.cs.acquireMode == "average" {
+				restoreAvg = origAvg
+			}
+			if err := sc.SetAcquisition(c.cs.acquireMode, c.cs.averageCount); err != nil {
+				return fmt.Errorf("acquisition: %w", err)
+			}
+			return nil
+		})
+		if haveOrig {
+			defer func() {
+				// The capture context may already be cancelled; restoring the
+				// mode still runs, with a bounded wait for the operation lock.
+				rctx, cancel := context.WithTimeout(context.Background(), restoreTimeout)
+				defer cancel()
+				if err := c.withOp(rctx, func() error {
+					return sc.SetAcquisitionRaw(origRaw, restoreAvg)
+				}); err != nil {
+					c.fail(fmt.Errorf("restore acquisition mode %q: %w", origRaw, err))
+				}
+			}()
 		}
-		if _, err := sc.WaitDone(ctx, c.cs.trigWait, pollEvery); err != nil {
+		if err != nil {
 			c.fail(err)
 			return
 		}
-		c.waited = time.Since(t0)
-		ref = c.req.Clock.Now()
-		c.refMode = "trigger"
+	}
+	if c.cs.trigger == "single" {
+		if err := c.withOp(ctx, func() error {
+			_, err := sc.Acquire("single")
+			return err
+		}); err != nil {
+			c.fail(fmt.Errorf("arm: %w", err))
+			return
+		}
+		if _, triggerAt, sawTrigger, err := c.waitDone(ctx, c.cs.trigWait, pollEvery); err != nil {
+			c.fail(err)
+			return
+		} else if sawTrigger {
+			ref = triggerAt
+			c.refMode = "trigger"
+		} else {
+			// The trigger state was never observed as triggered (for example
+			// a fast acquisition that was already stopped at the first poll):
+			// completion time is the best available anchor, and the clock note
+			// must say so rather than claiming a trigger-state time.
+			ref = c.req.Clock.Now()
+			c.refMode = "trigger-completion"
+		}
 	}
 	if c.cs.waveform {
 		for _, ch := range c.cs.channels {
@@ -210,20 +298,74 @@ func (c *capture) run(ctx context.Context) {
 		}
 	}
 	if c.cs.screenshot && ctx.Err() == nil {
-		if err := c.shot(); err != nil {
+		if err := c.shot(ctx); err != nil {
 			c.fail(fmt.Errorf("screenshot: %w", err))
 		}
 	}
 }
 
-func (c *capture) oneChannel(ctx context.Context, ch int, ref int64) error {
-	start := time.Now()
-	w, err := c.dev.scope.Waveform(ch)
-	if err != nil {
+// withOp runs f under the device operation lock, waiting for it or ctx.
+func (c *capture) withOp(ctx context.Context, f func() error) error {
+	if err := c.dev.op.Lock(ctx); err != nil {
 		return err
 	}
-	if rtt := time.Since(start); rtt > c.rttMax {
-		c.rttMax = rtt
+	defer c.dev.op.Unlock()
+	return f()
+}
+
+// waitDone polls the acquisition status, holding the operation lock only for
+// each poll and releasing it between polls, so an invoke (acquire stop/force,
+// or a step that produces the trigger) can run while the capture waits.
+// Waiting for the lock respects ctx. It returns the last state, the session
+// time when "triggered" was first seen and whether it was seen at all; that
+// time is the event anchor, not the later completion time.
+func (c *capture) waitDone(ctx context.Context, timeout, poll time.Duration) (state string, triggeredAt int64, sawTrigger bool, err error) {
+	deadline := time.Now().Add(timeout)
+	last := "unknown"
+	for {
+		var (
+			st   string
+			done bool
+		)
+		lerr := c.withOp(ctx, func() error {
+			var err error
+			st, _, err = c.dev.scope.TriggerState()
+			if err != nil {
+				return err
+			}
+			if st == "triggered" && !sawTrigger {
+				triggeredAt = c.req.Clock.Now()
+				sawTrigger = true
+			}
+			done, err = c.dev.scope.AcquisitionDone(st)
+			return err
+		})
+		if lerr != nil {
+			return last, triggeredAt, sawTrigger, lerr
+		}
+		last = st
+		if done {
+			return st, triggeredAt, sawTrigger, nil
+		}
+		if time.Now().After(deadline) {
+			return st, triggeredAt, sawTrigger, fmt.Errorf("acquisition did not complete within %s (state %s): check the trigger source, level, sweep and acquisition mode", timeout, st)
+		}
+		select {
+		case <-ctx.Done():
+			return st, triggeredAt, sawTrigger, ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+func (c *capture) oneChannel(ctx context.Context, ch int, ref int64) error {
+	var w *scpi.Waveform
+	if err := c.withOp(ctx, func() error {
+		var err error
+		w, err = c.dev.scope.Waveform(ch)
+		return err
+	}); err != nil {
+		return err
 	}
 	periodNs := int64(math.Round(w.DT * 1e9))
 	if periodNs < 1 {
@@ -239,7 +381,7 @@ func (c *capture) oneChannel(ctx context.Context, ch int, ref int64) error {
 		if end > len(w.Volts) {
 			end = len(w.Volts)
 		}
-		ev := &pluginv1.Event{TimestampNs: first + int64(off)*periodNs, StreamId: StreamAnalog,
+		ev := &pluginv1.Event{TimestampNs: first + int64(off)*periodNs, StreamId: analogStreamID(ch),
 			Payload: &pluginv1.Event_Analog{Analog: &pluginv1.AnalogBatch{
 				SamplePeriodNs: periodNs, Channels: []string{name}, Unit: "V", Samples: w.Volts[off:end]}}}
 		ectx, cancel := context.WithTimeout(ctx, emitTimeout)
@@ -269,7 +411,7 @@ func (c *capture) oneChannel(ctx context.Context, ch int, ref int64) error {
 		return err
 	}
 	meta := map[string]string{"channel": fmt.Sprint(ch), "source": w.Source, "samples": fmt.Sprint(len(w.Volts)), "dt_s": fmt.Sprint(w.DT),
-		"t0_s": fmt.Sprint(w.T0), "profile": c.dev.scope.P.ID, "profile_validated": fmt.Sprint(c.dev.scope.P.Validated), "unit": "V"}
+		"t0_s": fmt.Sprint(w.T0), "profile": c.dev.scope.P.ID, "profile_validated": fmt.Sprint(c.dev.scope.P.Validated && !c.synth), "unit": "V"}
 	if w.Note != "" {
 		meta["note"] = w.Note
 	}
@@ -282,9 +424,16 @@ func (c *capture) oneChannel(ctx context.Context, ch int, ref int64) error {
 	return nil
 }
 
-func (c *capture) shot() error {
-	img, mime, err := c.dev.scope.Screenshot()
-	if err != nil {
+func (c *capture) shot(ctx context.Context) error {
+	var (
+		img  []byte
+		mime string
+	)
+	if err := c.withOp(ctx, func() error {
+		var err error
+		img, mime, err = c.dev.scope.Screenshot()
+		return err
+	}); err != nil {
 		return err
 	}
 	ext := map[string]string{"image/png": ".png", "image/bmp": ".bmp", "image/jpeg": ".jpg"}[mime]
@@ -335,10 +484,10 @@ func (c *capture) clockInfo() *pluginv1.ClockInfo {
 		ci.Note = "SYNTHETIC oscilloscope; times only order the events"
 	case c.refMode == "trigger":
 		ci.Source = "host clock when the trigger state was first seen, plus the trace time axis (relative to the trigger point)"
-		ci.ErrorMaxNs = (pollEvery + c.rttMax).Nanoseconds()
-		ci.Note = fmt.Sprintf("the trigger fired between two %s status polls, so the stamp is late by at least the poll interval plus a reply round trip (%s seen for a transfer); "+
-			"the instrument's own latency to report the trigger was not measured, so the upper bound is not claimed. Sample spacing is the instrument's time base, not verified against a reference",
-			pollEvery, c.rttMax.Round(time.Millisecond))
+		ci.Note = fmt.Sprintf("the trigger state was first seen as triggered at the end of a status poll (%s apart), so the stamp is not early; the trigger fired between the previous status check and this poll, and the instrument's own latency to report it was not measured, so the late-side bound is not claimed. Sample spacing is the instrument's time base, not verified against a reference", pollEvery)
+	case c.refMode == "trigger-completion":
+		ci.Source = "host clock when the single-sequence completion was first seen, plus the trace time axis (relative to the trigger point)"
+		ci.Note = "the trigger state was never observed as triggered (for example the acquisition had already completed at the first status poll), so the event time is anchored at completion, not at the trigger; it is late by the unmeasured acquisition and reporting time. Sample spacing is the instrument's time base, not verified against a reference"
 	default:
 		ci.Source = "host clock at waveform transfer, plus the trace time axis"
 		ci.Note = "the instrument acquired earlier, at an unknown time; the stamp is only an upper bound on the acquisition time. Sample spacing is the instrument's time base, not verified against a reference"

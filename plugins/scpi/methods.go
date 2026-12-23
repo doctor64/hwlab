@@ -22,6 +22,11 @@ const (
 	defaultEnvelope = 200
 	// inlineBinary is the largest binary reply returned inline (base64).
 	inlineBinary = 4096
+	// maxInvokeWaveformPoints caps the points transferred by the SAFE
+	// Oscilloscope.waveform method. Full deep records belong to captures: on
+	// the DPO2024B a second consecutive 1 Mpoint transfer wedged USBTMC,
+	// while 125,000-point transfers are reliable.
+	maxInvokeWaveformPoints = 125_000
 )
 
 func m(capability string, danger pluginv1.Danger, name, desc, schema string) *pluginv1.MethodSpec {
@@ -43,14 +48,14 @@ func (p *Plugin) Info() *pluginv1.PluginInfo {
 				`{"type":"object","required":["command"],"properties":{"command":{"type":"string"}}}`),
 			m(S, safe, "query_binary", "send a query whose reply is an IEEE 488.2 block; returns size, sha256, a hex preview and, up to 4 KiB, the data as base64",
 				`{"type":"object","required":["command"],"properties":{"command":{"type":"string"}}}`),
-			m(S, confirm, "command", "send a raw SCPI message that is not a query; it can change or actuate the instrument (setting, reset, output enable...); check_error reads :SYSTem:ERRor? afterwards",
+			m(S, confirm, "command", "send a raw SCPI message that is not a query; it can change or actuate the instrument (setting, reset, output enable...); check_error reads the profile's error queue afterwards",
 				`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"check_error":{"type":"boolean"}}}`),
 
 			m(O, safe, "channels", "settings of one channel or of all channels (scale, offset, coupling, enabled, probe)", `{"type":"object","properties":{`+chProp+`}}`),
 			m(O, confirm, "configure_channel", "set vertical scale (V/div), offset (V), probe ratio, coupling (dc|ac|gnd) and/or enabled of one channel",
-				`{"type":"object","required":["channel"],"properties":{`+chProp+`,"scale":{"type":"number"},"offset":{"type":"number"},"probe":{"type":"number"},"coupling":{"enum":["dc","ac","gnd"]},"enabled":{"type":"boolean"}}}`),
+				`{"type":"object","required":["channel"],"properties":{`+chProp+`,"scale":{"type":"number"},"offset":{"type":"number","x-hwlab-number":true},"probe":{"type":"number"},"coupling":{"enum":["dc","ac","gnd"]},"enabled":{"type":"boolean"}}}`),
 			m(O, safe, "timebase", "horizontal scale (s/div) and offset", `{"type":"object"}`),
-			m(O, confirm, "set_timebase", "set horizontal scale (s/div) and/or offset (s)", `{"type":"object","properties":{"scale":{"type":"number"},"offset":{"type":"number"}}}`),
+			m(O, confirm, "set_timebase", "set horizontal scale (s/div) and/or offset (s)", `{"type":"object","properties":{"scale":{"type":"number"},"offset":{"type":"number","x-hwlab-number":true}}}`),
 			m(O, safe, "trigger", "edge-trigger source, slope, level and sweep", `{"type":"object"}`),
 			m(O, confirm, "set_trigger", "set edge-trigger channel, slope (rising|falling|either), level (V) and/or sweep (auto|normal|single)",
 				`{"type":"object","properties":{`+chProp+`,"slope":{"enum":["rising","falling","either"]},"level":{"type":"number"},"sweep":{"enum":["auto","normal","single"]}}}`),
@@ -58,7 +63,7 @@ func (p *Plugin) Info() *pluginv1.PluginInfo {
 			m(O, confirm, "acquire", "run, stop, single or force the acquisition", `{"type":"object","required":["action"],"properties":{"action":{"enum":["run","stop","single","force"]}}}`),
 			m(O, safe, "measure", "one built-in measurement of a channel (vpp, vmax, vmin, vavg, vrms, frequency, period, rise_time, fall_time, pulse_width, neg_pulse_width, duty)",
 				`{"type":"object","required":["item","channel"],"properties":{"item":{"type":"string"},`+chProp+`}}`),
-			m(O, safe, "waveform", "transfer the current waveform of one or more channels and return statistics plus a min/max envelope of at most `points` buckets (default 200, max 1000); it sets the instrument's waveform source; the full data belongs in a capture artifact",
+			m(O, safe, "waveform", "transfer the current waveform of one or more channels and return statistics plus a min/max envelope of at most `points` buckets (default 200, max 1000); on Tektronix the transfer is capped at the first 125000 points per channel and the statistics/envelope cover that prefix (a capture reads the full record); it sets the instrument's waveform source; the full data belongs in a capture artifact",
 				`{"type":"object","properties":{`+chProp+`,"channels":{"type":"array","items":{"type":"number"}},"points":{"type":"number","maximum":1000}}}`),
 		},
 	}
@@ -165,6 +170,10 @@ func (p *Plugin) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*plug
 		return nil, err
 	}
 	defer release()
+	if err := d.op.Lock(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer d.op.Unlock()
 
 	var res map[string]any
 	switch req.GetCapability() + "." + req.GetMethod() {
@@ -227,9 +236,10 @@ func scpiTimeout(err error) bool {
 
 func (d *device) identify() map[string]any {
 	pr := d.scope.P
+	validated := pr.Validated && d.entry.Fake == nil
 	return map[string]any{
 		"manufacturer": d.idn.Manufacturer, "model": d.idn.Model, "serial": d.idn.Serial, "firmware": d.idn.Firmware, "idn": d.idn.Raw,
-		"endpoint": d.inst.Describe(), "profile": pr.ID, "profile_name": pr.Name, "profile_validated": pr.Validated,
+		"endpoint": d.inst.Describe(), "profile": pr.ID, "profile_name": pr.Name, "profile_validated": validated,
 		"profile_notes": strs(pr.Notes), "scope_semantics": !pr.Scopeless(), "channels": float64(d.scope.Channels),
 		"stale_reply_bytes": float64(d.inst.StaleBytes()),
 	}
@@ -304,7 +314,7 @@ func (d *device) command(a map[string]any) (map[string]any, error) {
 	}
 	res := map[string]any{"command": c, "sent": true}
 	if chk != nil && *chk {
-		code, msg, qerr := d.inst.ErrorQueue()
+		code, msg, qerr := d.scope.ErrorQueue()
 		switch {
 		case qerr != nil:
 			res["error_queue"] = "unavailable: " + qerr.Error()
@@ -497,7 +507,7 @@ func (d *device) waveform(a map[string]any) (map[string]any, error) {
 	}
 	out := make([]any, 0, len(chans))
 	for _, ch := range chans {
-		w, err := d.scope.Waveform(ch)
+		w, err := d.scope.WaveformLimited(ch, maxInvokeWaveformPoints)
 		if err != nil {
 			return nil, wrapArg(err)
 		}

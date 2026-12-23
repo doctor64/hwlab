@@ -6,8 +6,10 @@ package scpi
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +25,15 @@ type Transport interface {
 	Close() error
 	// Describe names the endpoint for messages and device properties.
 	Describe() string
+}
+
+// Recoverer is implemented by transports that must reset an interrupted reply
+// so the next command starts from a clean state (USBTMC aborts bulk-in and
+// issues INITIATE_CLEAR). Instrument calls it when a reply deadline expires
+// between chunks, where no transport Read runs and the transport's own error
+// recovery cannot.
+type Recoverer interface {
+	Recover() error
 }
 
 // DefaultPort is the raw SCPI socket port of LAN instruments.
@@ -131,34 +142,113 @@ func (t *tcpTransport) Read(p []byte, timeout time.Duration) (int, error) {
 func (t *tcpTransport) Close() error     { return t.c.Close() }
 func (t *tcpTransport) Describe() string { return t.desc }
 
-type fileTransport struct {
-	f    *os.File
-	desc string
+// Recover drains reply bytes left on the socket after an interrupted query so
+// the next command does not read them as its reply. It stops after a short idle
+// or a bounded number of bytes; any read error ends the drain.
+func (t *tcpTransport) Recover() error {
+	const (
+		idle = 50 * time.Millisecond
+		max  = 1 << 20
+	)
+	buf := make([]byte, 8<<10)
+	for drained := 0; drained < max; {
+		_ = t.c.SetReadDeadline(time.Now().Add(idle))
+		n, err := t.c.Read(buf)
+		drained += n
+		if err != nil {
+			return nil
+		}
+	}
+	return nil
 }
 
-// OpenUSBTMC opens a Linux usbtmc device node. The driver applies its own
-// read timeout, so Read ignores the requested one when the node cannot set
-// deadlines.
+type fileTransport struct {
+	f        *os.File
+	desc     string
+	chunkGap time.Duration
+}
+
+// defaultUSBTMCChunkGap spaces back-to-back 4000-byte requests. The
+// DPO2024B's USB stack occasionally stalls on a burst of requests with no gap
+// at all (~2e-4 per request); 0.5 ms reduced that to 0 errors in 667,938
+// requests (600 four-channel 200 us/div captures).
+const defaultUSBTMCChunkGap = 500 * time.Microsecond
+
+// usbtmcChunkGapEnv overrides the gap in milliseconds (0 disables it).
+const usbtmcChunkGapEnv = "HWLAB_USBTMC_CHUNK_GAP_MS"
+
+func usbtmcChunkGapFromEnv() (time.Duration, error) {
+	v, ok := os.LookupEnv(usbtmcChunkGapEnv)
+	if !ok || strings.TrimSpace(v) == "" {
+		return defaultUSBTMCChunkGap, nil
+	}
+	ms, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) || ms > 3600*1000 {
+		return 0, fmt.Errorf("%s=%q: want milliseconds between 0 and 3600000", usbtmcChunkGapEnv, v)
+	}
+	return time.Duration(ms * float64(time.Millisecond)), nil
+}
+
+// OpenUSBTMC opens a Linux usbtmc device node and locks it exclusively so a
+// second process cannot interleave commands on the same instrument.
 func OpenUSBTMC(path string) (Transport, error) {
+	gap, err := usbtmcChunkGapFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &fileTransport{f: f, desc: "usbtmc:" + path}, nil
+	if err := lockUSBTMC(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &fileTransport{f: f, desc: "usbtmc:" + path, chunkGap: gap}, nil
 }
 
 func (t *fileTransport) Write(p []byte) error {
 	_, err := t.f.Write(p)
+	if err != nil && !errors.Is(err, os.ErrClosed) {
+		_ = recoverUSBTMC(t.f)
+	}
 	return err
 }
 
+// isReadTimeout reports whether err is the usbtmc driver's own ETIMEDOUT or a
+// deadline error from a transport that honours SetReadDeadline.
+func isReadTimeout(err error) bool {
+	return err != nil && (errors.Is(err, os.ErrDeadlineExceeded) || os.IsTimeout(err))
+}
+
+// usbtmcReadChunk keeps one userspace read request below the kernel's
+// USBTMC_BUFSIZE (4096). Larger requests make usbtmc_read call the multi-URB
+// generic path; when a short packet ends a bulk transfer early the driver
+// kills the remaining URBs ("nonzero read bulk status received: -2") and the
+// scope stays mid-response, so the next request sees waveform bytes as a
+// USBTMC header ("wrong MsgID") and writes then time out.
+const usbtmcReadChunk = 4000
+
 func (t *fileTransport) Read(p []byte, timeout time.Duration) (int, error) {
+	chunked := len(p) > usbtmcReadChunk
+	if chunked {
+		p = p[:usbtmcReadChunk]
+	}
 	_ = t.f.SetReadDeadline(time.Now().Add(timeout))
 	n, err := t.f.Read(p)
 	if n > 0 {
+		if t.chunkGap > 0 && chunked && n == usbtmcReadChunk {
+			sleepUSBTMC(t.chunkGap)
+		}
 		return n, nil
 	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	if err != nil && !errors.Is(err, os.ErrClosed) {
+		// A timed-out usbtmc read leaves the bulk-IN endpoint and the scope's
+		// response state out of sync; abort bulk-in and INITIATE_CLEAR so the
+		// next command can talk to the device without a physical reset.
+		_ = recoverUSBTMC(t.f)
+	}
+	if isReadTimeout(err) {
 		return 0, ErrTimeout
 	}
 	return 0, err
@@ -166,3 +256,7 @@ func (t *fileTransport) Read(p []byte, timeout time.Duration) (int, error) {
 
 func (t *fileTransport) Close() error     { return t.f.Close() }
 func (t *fileTransport) Describe() string { return t.desc }
+
+// Recover resets an interrupted USBTMC transfer so the next command starts
+// clean: abort any bulk-IN transfer and issue INITIATE_CLEAR.
+func (t *fileTransport) Recover() error { return recoverUSBTMC(t.f) }

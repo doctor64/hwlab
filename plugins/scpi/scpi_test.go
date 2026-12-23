@@ -2,9 +2,11 @@ package scpiplugin
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,13 +40,39 @@ func fakePlugin(t *testing.T, profile string) (*Plugin, *scpi.Fake, string) {
 	return NewWith(list, open), f, id
 }
 
+// nonSynthFakePlugin serves a fake over a transport but does not mark the
+// entry as synthetic, so capture clock metadata takes the real-instrument
+// path while the instrument itself is still the in-process fake.
+func nonSynthFakePlugin(t *testing.T, profile string) (*Plugin, *scpi.Fake, string) {
+	t.Helper()
+	pr, ok := scpi.ProfileByID(profile)
+	if !ok {
+		t.Fatalf("no profile %s", profile)
+	}
+	f := scpi.NewFake(pr)
+	t.Cleanup(f.Close)
+	id := "fake-real-clock"
+	list := func() ([]Entry, error) {
+		return []Entry{{ID: id, Source: "env", Addr: scpi.Addr{Kind: scpi.KindTCP, Target: "192.0.2.1:5025"}}}, nil
+	}
+	open := func(Entry, time.Duration) (scpi.Transport, error) {
+		return f.Dial(), nil
+	}
+	return NewWith(list, open), f, id
+}
+
 func invoke(t *testing.T, p *Plugin, dev, capName, method string, args map[string]any) (map[string]any, error) {
+	t.Helper()
+	return invokeCtx(t, context.Background(), p, dev, capName, method, args)
+}
+
+func invokeCtx(t *testing.T, ctx context.Context, p *Plugin, dev, capName, method string, args map[string]any) (map[string]any, error) {
 	t.Helper()
 	s, err := structpb.NewStruct(args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{DeviceId: dev, Capability: capName, Method: method, Args: s})
+	r, err := p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: dev, Capability: capName, Method: method, Args: s})
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +101,7 @@ func TestListDevices(t *testing.T) {
 }
 
 func TestIdentifyAndProfiles(t *testing.T) {
-	for _, prof := range []string{"rigol", "siglent"} {
+	for _, prof := range []string{"rigol", "siglent", "tektronix"} {
 		p, _, id := fakePlugin(t, prof)
 		if err := p.OpenDevice(context.Background(), id, nil); err != nil {
 			t.Fatal(err)
@@ -147,8 +175,47 @@ func TestQueryCommandSafety(t *testing.T) {
 	}
 }
 
+func TestCommandCheckError(t *testing.T) {
+	for _, prof := range []string{"generic", "rigol", "tektronix"} {
+		t.Run(prof, func(t *testing.T) {
+			p, _, id := fakePlugin(t, prof)
+			r, err := invoke(t, p, id, pluginv1.CapSCPI, "command", map[string]any{"command": ":BOGUS 1", "check_error": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eq, ok := r["error_queue"].(map[string]any)
+			want := float64(-113)
+			if prof == "tektronix" {
+				want = 113
+			}
+			if !ok || eq["code"] != want {
+				t.Fatalf("error_queue = %v (result %v)", r["error_queue"], r)
+			}
+		})
+	}
+}
+
+func TestWaveformInvokeCap(t *testing.T) {
+	p, f, id := fakePlugin(t, "tektronix")
+	r, err := invoke(t, p, id, pluginv1.CapOscilloscope, "waveform", map[string]any{"channel": 1, "points": 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log := strings.Join(f.Log(), "\n"); !strings.Contains(log, ":DATa:STOP 125000") {
+		t.Errorf("invoke did not cap the transfer:\n%s", log)
+	}
+	ws, _ := r["waveforms"].([]any)
+	if len(ws) != 1 {
+		t.Fatalf("waveforms: %v", r)
+	}
+	note, _ := ws[0].(map[string]any)["note"].(string)
+	if !strings.Contains(note, "first 125000 of 1250000 points") {
+		t.Errorf("note = %q", note)
+	}
+}
+
 func TestWaveformIsSummarised(t *testing.T) {
-	for _, prof := range []string{"rigol", "siglent"} {
+	for _, prof := range []string{"rigol", "siglent", "tektronix"} {
 		p, _, id := fakePlugin(t, prof)
 		r, err := invoke(t, p, id, pluginv1.CapOscilloscope, "waveform", map[string]any{"channel": 2, "points": 100})
 		if err != nil {
@@ -182,8 +249,144 @@ func startCap(t *testing.T, p *Plugin, id string, cfg map[string]any, dir string
 	return c, sink, err
 }
 
+func waitLog(t *testing.T, f *scpi.Fake, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		log := strings.Join(f.Log(), "\n")
+		if strings.Contains(log, want) || time.Now().After(deadline) {
+			return log
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestCaptureRestoresRawAcquireMode(t *testing.T) {
+	p, f, id := fakePlugin(t, "tektronix")
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := p.device(id)
+	if err := d.inst.Command(":ACQuire:MODe PEAK"); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := startCap(t, p, id, map[string]any{
+		"channels": []any{1.0}, "trigger": "none",
+		"acquire_mode": "average", "average_count": 32.0,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	// The fake's net.Pipe may process the last restore command after Wait returns.
+	log := waitLog(t, f, ":ACQuire:NUMAVg 16")
+	for _, want := range []string{
+		":ACQuire:MODe AVE", ":ACQuire:NUMAVg 32",
+		":ACQuire:MODe PEAK", ":ACQuire:NUMAVg 16",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("capture log lacks %q:\n%s", want, log)
+		}
+	}
+	mode, raw, avg, err := d.scope.Acquisition()
+	if err != nil || mode != "peak" || raw != "PEAK" || avg != 16 {
+		t.Fatalf("restored acquisition: %q %q %d %v", mode, raw, avg, err)
+	}
+}
+
+// failWriteTransport fails a write whose message contains failOn.
+type failWriteTransport struct {
+	scpi.Transport
+	failOn string
+}
+
+func (f *failWriteTransport) Write(p []byte) error {
+	if strings.Contains(string(p), f.failOn) {
+		return errors.New("injected write failure")
+	}
+	return f.Transport.Write(p)
+}
+
+func TestCaptureKeepsRestoreError(t *testing.T) {
+	pr, _ := scpi.ProfileByID("tektronix")
+	f := scpi.NewFake(pr)
+	f.NeverTrigger()
+	t.Cleanup(f.Close)
+	id := "fake-restore-error"
+	list := func() ([]Entry, error) { return []Entry{{ID: id, Source: "fake", Fake: f}}, nil }
+	open := func(e Entry, _ time.Duration) (scpi.Transport, error) {
+		return &failWriteTransport{Transport: e.Fake.Dial(), failOn: ":ACQuire:MODe SAM"}, nil
+	}
+	p := NewWith(list, open)
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := startCap(t, p, id, map[string]any{
+		"channels": []any{1.0}, "trigger": "single", "trigger_timeout_s": 0.15,
+		"acquire_mode": "average",
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Wait()
+	if err == nil {
+		t.Fatal("capture succeeded")
+	}
+	if !strings.Contains(err.Error(), "acquisition did not complete") || !strings.Contains(err.Error(), "restore acquisition mode") {
+		t.Fatalf("joined errors: %v", err)
+	}
+}
+
+func TestCaptureAverageMode(t *testing.T) {
+	p, f, id := fakePlugin(t, "tektronix")
+	dir := t.TempDir()
+	c, _, err := startCap(t, p, id, map[string]any{"channels": []any{1.0}, "trigger": "none", "acquire_mode": "average"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	// The fake's net.Pipe may process the restore just after Wait returns.
+	log := waitLog(t, f, ":ACQuire:MODe SAM")
+	for _, want := range []string{":ACQuire:MODe AVE", ":ACQuire:NUMAVg 16", ":ACQuire:MODe SAM"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("capture log lacks %q:\n%s", want, log)
+		}
+	}
+
+	p, f, id = fakePlugin(t, "tektronix")
+	c, _, err = startCap(t, p, id, map[string]any{"channels": []any{1.0}, "trigger": "none", "acquire_mode": "average", "average_count": 32.0}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if log := strings.Join(f.Log(), "\n"); !strings.Contains(log, ":ACQuire:NUMAVg 32") {
+		t.Errorf("average_count 32 not sent:\n%s", log)
+	}
+}
+
+func TestCaptureAcquireValidation(t *testing.T) {
+	p, _, id := fakePlugin(t, "tektronix")
+	for _, cfg := range []map[string]any{
+		{"acquire_mode": "hi-res"},
+		{"average_count": 16.0},
+		{"acquire_mode": "average", "average_count": 12.0},
+		{"acquire_mode": "average", "average_count": 1024.0},
+		{"acquire_mode": "average", "average_count": 16.5},
+	} {
+		if _, _, err := startCap(t, p, id, cfg, t.TempDir()); err == nil {
+			t.Errorf("%v accepted", cfg)
+		}
+	}
+}
+
 func TestCaptureSingleTrigger(t *testing.T) {
-	for _, prof := range []string{"rigol", "siglent"} {
+	for _, prof := range []string{"rigol", "siglent", "tektronix"} {
 		p, _, id := fakePlugin(t, prof)
 		dir := t.TempDir()
 		c, sink, err := startCap(t, p, id, map[string]any{"channels": []any{1.0, 2.0}, "trigger": "single", "screenshot": true}, dir)
@@ -227,6 +430,627 @@ func TestCaptureSingleTrigger(t *testing.T) {
 		if !strings.HasPrefix(string(csv), "time_s,ch1_volts") {
 			t.Errorf("%s: csv header %.40q", prof, csv)
 		}
+	}
+}
+
+func TestCaptureUsesOneStreamPerChannel(t *testing.T) {
+	p, _, id := fakePlugin(t, "rigol")
+	c, start, err := p.StartCapture(context.Background(), pluginsdk.CaptureRequest{
+		DeviceID: id, Config: map[string]any{"channels": []any{1.0, 2.0}, "trigger": "none", "screenshot": false},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(0),
+	}, pluginsdk.NewTestSink(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(start.Streams) != 2 || start.Streams[0].StreamId != "analog-ch1" || start.Streams[1].StreamId != "analog-ch2" {
+		t.Fatalf("streams: %+v", start.Streams)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWaveformBitsOption(t *testing.T) {
+	o, err := parseOptions(map[string]any{"waveform_bits": 16.0})
+	if err != nil || o.waveformBits != 16 {
+		t.Fatalf("waveform_bits: %+v %v", o, err)
+	}
+	if _, err := parseOptions(map[string]any{"waveform_bits": 12.0}); err == nil {
+		t.Fatal("waveform_bits 12 accepted")
+	}
+	p, _, id := fakePlugin(t, "tektronix")
+	if err := p.OpenDevice(context.Background(), id, map[string]any{"waveform_bits": 16.0}); err != nil {
+		t.Fatal(err)
+	}
+	d := p.device(id)
+	if d == nil || d.scope.P.WaveformBits != 16 {
+		t.Fatalf("profile bits: %+v", d)
+	}
+	if scpi.Tektronix().WaveformBits != 0 {
+		t.Fatal("shared Tektronix profile was mutated")
+	}
+	if err := p.OpenDevice(context.Background(), id, map[string]any{"waveform_bits": 8.0}); err != nil {
+		t.Fatalf("Tektronix waveform_bits 8: %v", err)
+	}
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := p.device(id); d == nil || d.scope.P.WaveformBits != 8 {
+		t.Fatalf("default Tektronix width: %+v", d)
+	}
+	if scpi.Tektronix().WaveformBits != 0 {
+		t.Fatal("shared Tektronix profile was mutated")
+	}
+	// Profiles that do not decode the width reject the option instead of
+	// recording attributes the transfer does not honour.
+	for _, prof := range []string{"rigol", "siglent", "generic"} {
+		for _, bits := range []float64{16.0, 8.0} {
+			fp, _, fid := fakePlugin(t, prof)
+			err := fp.OpenDevice(context.Background(), fid, map[string]any{"waveform_bits": bits})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Errorf("%s waveform_bits %v: err %v, want InvalidArgument", prof, bits, err)
+			}
+		}
+	}
+}
+
+func TestCaptureDefaultWaveformBits(t *testing.T) {
+	p, _, id := fakePlugin(t, "tektronix")
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := pluginsdk.NewTestSink(16)
+	c, start, err := p.StartCapture(context.Background(), pluginsdk.CaptureRequest{
+		DeviceID: id, CaptureID: "c1",
+		Config:      map[string]any{"channels": []any{1.0}, "trigger": "none"},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(1_000),
+	}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if len(start.Streams) != 1 || start.Streams[0].Attributes["waveform_bits"] != "8" {
+		t.Fatalf("stream attributes: %+v", start.Streams)
+	}
+}
+
+func TestCaptureWaveformBits16(t *testing.T) {
+	p, f, id := fakePlugin(t, "tektronix")
+	if err := p.OpenDevice(context.Background(), id, map[string]any{"waveform_bits": 16.0}); err != nil {
+		t.Fatal(err)
+	}
+	sink := pluginsdk.NewTestSink(16)
+	c, start, err := p.StartCapture(context.Background(), pluginsdk.CaptureRequest{
+		DeviceID: id, CaptureID: "c1",
+		Config:      map[string]any{"channels": []any{1.0}, "trigger": "none"},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(1_000),
+	}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if len(start.Streams) != 1 || start.Streams[0].Attributes["waveform_bits"] != "16" {
+		t.Fatalf("stream attributes: %+v", start.Streams)
+	}
+	log := strings.Join(f.Log(), "\n")
+	if !strings.Contains(log, ":DATa:WIDth 2") {
+		t.Fatalf("16-bit capture did not request 2-byte data:\n%s", log)
+	}
+	evs := sink.Drain()
+	if len(evs) == 0 {
+		t.Fatal("no analog events")
+	}
+	samples := evs[0].GetAnalog().GetSamples()
+	if len(samples) != 1200 {
+		t.Fatalf("samples = %d, want 1200", len(samples))
+	}
+	minV, maxV := samples[0], samples[0]
+	for _, v := range samples {
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	if maxV < 0.45 || maxV > 0.55 || minV > -0.45 || minV < -0.55 {
+		t.Fatalf("16-bit amplitude range [%v, %v], want about [-0.5, 0.5]", minV, maxV)
+	}
+}
+
+type slowTransport struct {
+	t scpi.Transport
+	d time.Duration
+}
+
+func (s *slowTransport) Write(p []byte) error { time.Sleep(s.d); return s.t.Write(p) }
+func (s *slowTransport) Read(p []byte, timeout time.Duration) (int, error) {
+	return s.t.Read(p, timeout)
+}
+func (s *slowTransport) Close() error     { return s.t.Close() }
+func (s *slowTransport) Describe() string { return s.t.Describe() }
+
+// exclusiveOpener models a USBTMC node with an exclusive open lock: a second
+// open fails until the first transport is closed.
+type exclusiveOpener struct {
+	f        *scpi.Fake
+	mu       sync.Mutex
+	open     int
+	opened   int
+	closed   int
+	failNext bool
+}
+
+func (o *exclusiveOpener) openTransport(e Entry, _ time.Duration) (scpi.Transport, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.failNext {
+		o.failNext = false
+		return nil, errors.New("injected open failure")
+	}
+	if o.open != 0 {
+		return nil, errors.New("device is in use by another process")
+	}
+	o.open++
+	o.opened++
+	return &exclusiveTransport{Transport: e.Fake.Dial(), o: o}, nil
+}
+
+func (o *exclusiveOpener) stats() (open, opened, closed int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.open, o.opened, o.closed
+}
+
+func (o *exclusiveOpener) failOpen() {
+	o.mu.Lock()
+	o.failNext = true
+	o.mu.Unlock()
+}
+
+type exclusiveTransport struct {
+	scpi.Transport
+	o      *exclusiveOpener
+	closed bool
+}
+
+func (t *exclusiveTransport) Close() error {
+	err := t.Transport.Close()
+	t.o.mu.Lock()
+	if !t.closed {
+		t.closed = true
+		t.o.open--
+		t.o.closed++
+	}
+	t.o.mu.Unlock()
+	return err
+}
+
+func exclusivePlugin(t *testing.T, profile string) (*Plugin, *scpi.Fake, *exclusiveOpener, string) {
+	t.Helper()
+	pr, ok := scpi.ProfileByID(profile)
+	if !ok {
+		t.Fatalf("no profile %s", profile)
+	}
+	f := scpi.NewFake(pr)
+	t.Cleanup(f.Close)
+	id := "fake-exclusive"
+	o := &exclusiveOpener{f: f}
+	list := func() ([]Entry, error) {
+		return []Entry{{ID: id, Source: "fake", Fake: f}}, nil
+	}
+	return NewWith(list, o.openTransport), f, o, id
+}
+
+func TestOpenDeviceClosesOldBeforeReopening(t *testing.T) {
+	p, _, o, id := exclusivePlugin(t, "rigol")
+	if err := p.OpenDevice(context.Background(), id, map[string]any{"timeout_ms": 1000.0}); err != nil {
+		t.Fatal(err)
+	}
+	d1 := p.device(id)
+	if d1 == nil {
+		t.Fatal("device not open")
+	}
+	if err := p.OpenDevice(context.Background(), id, map[string]any{"profile": "generic", "timeout_ms": 2000.0}); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	d2 := p.device(id)
+	if d2 == nil || d2 == d1 {
+		t.Fatalf("device not replaced: %p", d2)
+	}
+	if d2.opts.profile != "generic" || d2.opts.timeout != 2*time.Second {
+		t.Fatalf("new options: %+v", d2.opts)
+	}
+	open, opened, closed := o.stats()
+	if open != 1 || opened != 2 || closed != 1 {
+		t.Fatalf("exclusive open state: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+	r, err := invoke(t, p, id, pluginv1.CapSCPI, "identify", nil)
+	if err != nil || r["profile"] != "generic" {
+		t.Fatalf("replacement device not active: %v %v", r, err)
+	}
+	if err := p.CloseDevice(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if p.device(id) != nil {
+		t.Fatal("device still in map after close")
+	}
+	if open, opened, closed = o.stats(); open != 0 || opened != 2 || closed != 2 {
+		t.Fatalf("after close: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+}
+
+func TestOpenDeviceKeepsOldOnContextCancel(t *testing.T) {
+	p, _, o, id := exclusivePlugin(t, "rigol")
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	old := p.device(id)
+	if err := old.op.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := p.OpenDevice(ctx, id, map[string]any{"profile": "generic"})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v, want DeadlineExceeded", err)
+	}
+	if p.device(id) != old {
+		t.Fatal("old device was removed after a cancelled reopen")
+	}
+	if open, opened, closed := o.stats(); open != 1 || opened != 1 || closed != 0 {
+		t.Fatalf("exclusive open state: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+	old.op.Unlock()
+	r, err := invoke(t, p, id, pluginv1.CapSCPI, "identify", nil)
+	if err != nil || r["profile"] != "rigol" {
+		t.Fatalf("old device unusable after cancelled reopen: %v %v", r, err)
+	}
+	_ = p.CloseDevice(context.Background(), id)
+}
+
+func TestCloseDeviceKeepsDeviceOnContextCancel(t *testing.T) {
+	p, _, o, id := exclusivePlugin(t, "rigol")
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := p.device(id)
+	if err := d.op.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := p.CloseDevice(ctx, id)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v, want DeadlineExceeded", err)
+	}
+	if p.device(id) != d {
+		t.Fatal("device was removed after a cancelled close")
+	}
+	if open, opened, closed := o.stats(); open != 1 || opened != 1 || closed != 0 {
+		t.Fatalf("exclusive open state: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+	d.op.Unlock()
+	if err := p.CloseDevice(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if p.device(id) != nil {
+		t.Fatal("device still in map after close")
+	}
+	if open, opened, closed := o.stats(); open != 0 || opened != 1 || closed != 1 {
+		t.Fatalf("after close: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+}
+
+func TestOpenDeviceFailureAfterClosingOldLeavesNoLeakedDevice(t *testing.T) {
+	p, _, o, id := exclusivePlugin(t, "rigol")
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	o.failOpen()
+	err := p.OpenDevice(context.Background(), id, map[string]any{"profile": "generic"})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("err = %v, want Unavailable", err)
+	}
+	if p.device(id) != nil {
+		t.Fatal("failed reopen left a device in the map")
+	}
+	if open, opened, closed := o.stats(); open != 0 || opened != 1 || closed != 1 {
+		t.Fatalf("leaked transport: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatalf("open after failed reopen: %v", err)
+	}
+	if p.device(id) == nil {
+		t.Fatal("device not opened after failed reopen")
+	}
+	_ = p.CloseDevice(context.Background(), id)
+}
+
+func TestConcurrentOpenDeviceSerialised(t *testing.T) {
+	p, _, o, id := exclusivePlugin(t, "rigol")
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- p.OpenDevice(context.Background(), id, nil)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent open: %v", err)
+		}
+	}
+	if open, opened, closed := o.stats(); open != 1 || opened != 2 || closed != 1 {
+		t.Fatalf("exclusive open state: open=%d opened=%d closed=%d", open, opened, closed)
+	}
+	if err := p.CloseDevice(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentInvokesAreSerialised(t *testing.T) {
+	pr, _ := scpi.ProfileByID("tektronix")
+	f := scpi.NewFake(pr)
+	t.Cleanup(f.Close)
+	id := "fake-serial"
+	list := func() ([]Entry, error) { return []Entry{{ID: id, Source: "fake", Fake: f}}, nil }
+	open := func(e Entry, _ time.Duration) (scpi.Transport, error) {
+		return &slowTransport{t: e.Fake.Dial(), d: 200 * time.Microsecond}, nil
+	}
+	p := NewWith(list, open)
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, ch := range []float64{1, 2} {
+		wg.Add(1)
+		go func(ch float64) {
+			defer wg.Done()
+			_, err := invoke(t, p, id, pluginv1.CapOscilloscope, "waveform", map[string]any{"channel": ch, "points": 5})
+			errs <- err
+		}(ch)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := f.Log()
+	src1, src2 := -1, -1
+	var curves []int
+	for i, ln := range lines {
+		switch {
+		case strings.Contains(ln, ":DATa:SOUrce CH1"):
+			src1 = i
+		case strings.Contains(ln, ":DATa:SOUrce CH2"):
+			src2 = i
+		case strings.Contains(ln, ":CURVe?"):
+			curves = append(curves, i)
+		}
+	}
+	if src1 < 0 || src2 < 0 || len(curves) < 2 {
+		t.Fatalf("unexpected commands: %q", lines)
+	}
+	first, second := src1, src2
+	if second < first {
+		first, second = second, first
+	}
+	if first >= second || curves[0] >= second {
+		t.Fatalf("waveform sequences interleaved (sources %d/%d, curves %v):\n%s", src1, src2, curves, strings.Join(lines, "\n"))
+	}
+}
+
+func TestCaptureBlocksInvoke(t *testing.T) {
+	pr, _ := scpi.ProfileByID("tektronix")
+	f := scpi.NewFake(pr)
+	t.Cleanup(f.Close)
+	id := "fake-cap-serial"
+	list := func() ([]Entry, error) { return []Entry{{ID: id, Source: "fake", Fake: f}}, nil }
+	open := func(e Entry, _ time.Duration) (scpi.Transport, error) {
+		return &slowTransport{t: e.Fake.Dial(), d: 200 * time.Microsecond}, nil
+	}
+	p := NewWith(list, open)
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := pluginsdk.NewTestSink(16)
+	c, _, err := p.StartCapture(context.Background(), pluginsdk.CaptureRequest{
+		DeviceID: id, CaptureID: "c1",
+		Config:      map[string]any{"channels": []any{1.0}, "trigger": "none"},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(1_000),
+	}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := invoke(t, p, id, pluginv1.CapOscilloscope, "waveform", map[string]any{"channel": 2, "points": 5})
+		done <- err
+	}()
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	lines := f.Log()
+	src1, src2 := -1, -1
+	var curves []int
+	for i, ln := range lines {
+		switch {
+		case strings.Contains(ln, ":DATa:SOUrce CH1"):
+			src1 = i
+		case strings.Contains(ln, ":DATa:SOUrce CH2"):
+			src2 = i
+		case strings.Contains(ln, ":CURVe?"):
+			curves = append(curves, i)
+		}
+	}
+	if src1 < 0 || src2 < 0 || len(curves) < 2 {
+		t.Fatalf("unexpected commands: %q", lines)
+	}
+	// Either order is fine; each channel's multi-command sequence must be
+	// contiguous and not interleave with the other.
+	first, second := src1, src2
+	if src2 < src1 {
+		first, second = src2, src1
+	}
+	if first >= curves[0] || curves[0] >= second {
+		t.Fatalf("capture and invoke interleaved (ch1 %d, ch2 %d, curves %v):\n%s", src1, src2, curves, strings.Join(lines, "\n"))
+	}
+}
+
+func TestInvokeDuringTriggerWait(t *testing.T) {
+	p, f, id := fakePlugin(t, "rigol")
+	f.NeverTrigger()
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, _, err := p.StartCapture(ctx, pluginsdk.CaptureRequest{
+		DeviceID: id, CaptureID: "c1",
+		Config:      map[string]any{"trigger": "single", "trigger_timeout_s": 30.0},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(1_000),
+	}, pluginsdk.NewTestSink(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let the capture reach the trigger wait.
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	ictx, icancel := context.WithTimeout(context.Background(), time.Second)
+	defer icancel()
+	if _, err := invokeCtx(t, ictx, p, id, pluginv1.CapSCPI, "command", map[string]any{"command": ":RUN"}); err != nil {
+		t.Fatalf("invoke during trigger wait: %v", err)
+	}
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("invoke took %v during trigger wait", d)
+	}
+	ran := false
+	for _, ln := range f.Log() {
+		if ln == ":RUN" {
+			ran = true
+		}
+	}
+	if !ran {
+		t.Fatal("invoke did not reach the instrument during the trigger wait")
+	}
+	cancel()
+	_ = c.Wait()
+}
+
+func TestInvokeLockRespectsContext(t *testing.T) {
+	p, f, id := fakePlugin(t, "rigol")
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := p.device(id)
+	if err := d.op.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.Log())
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := invokeCtx(t, ctx, p, id, pluginv1.CapSCPI, "command", map[string]any{"command": ":RUN"}); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("err = %v, want DeadlineExceeded", err)
+	}
+	d.op.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	for _, ln := range f.Log()[before:] {
+		if strings.Contains(ln, ":RUN") {
+			t.Fatalf("timed-out command ran later: %q", f.Log()[before:])
+		}
+	}
+}
+
+func TestCaptureAnchorsEventsAtTriggerTime(t *testing.T) {
+	p, f, id := nonSynthFakePlugin(t, "tektronix")
+	f.CompletionDelay(20) // ~1 s between TRIGGER and the completion (SAVE)
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := pluginsdk.NewTestSink(16)
+	start := time.Now()
+	c, _, err := p.StartCapture(context.Background(), pluginsdk.CaptureRequest{
+		DeviceID: id, CaptureID: "c1",
+		Config:      map[string]any{"channels": []any{1.0}, "trigger": "single", "trigger_timeout_s": 10.0},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(0),
+	}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	evs := sink.Drain()
+	if len(evs) == 0 {
+		t.Fatal("no analog events")
+	}
+	ts := time.Duration(evs[0].TimestampNs)
+	// The event anchor must be the first TRIGGER poll, not completion ~1 s later.
+	if elapsed-ts < 500*time.Millisecond {
+		t.Fatalf("event timestamp %v is near completion %v: not anchored at the trigger", ts, elapsed)
+	}
+	ci := c.Result().Clock
+	if ci == nil || !strings.Contains(ci.Source, "trigger state was first seen") {
+		t.Fatalf("clock source = %+v, want trigger-state anchor", ci)
+	}
+	if ci.ErrorMinNs != 0 || !ci.ErrorMinBounded {
+		t.Fatalf("clock lower bound = [%d bounded=%v], want [0 bounded]", ci.ErrorMinNs, ci.ErrorMinBounded)
+	}
+	if ci.ErrorMaxBounded || ci.ErrorMaxNs != 0 {
+		t.Fatalf("clock late side = [%d bounded=%v], want unbounded with no numeric bound", ci.ErrorMaxNs, ci.ErrorMaxBounded)
+	}
+	if strings.Contains(ci.Note, "at least") || strings.Contains(ci.Note, "reply round trip") ||
+		!strings.Contains(ci.Note, "late-side bound is not claimed") {
+		t.Fatalf("clock note is misleading: %q", ci.Note)
+	}
+}
+
+func TestCaptureClockFallbackWhenTriggerNotObserved(t *testing.T) {
+	p, f, id := nonSynthFakePlugin(t, "tektronix")
+	f.CompleteImmediately()
+	if err := p.OpenDevice(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := pluginsdk.NewTestSink(16)
+	c, _, err := p.StartCapture(context.Background(), pluginsdk.CaptureRequest{
+		DeviceID: id, CaptureID: "c1",
+		Config:      map[string]any{"channels": []any{1.0}, "trigger": "single", "trigger_timeout_s": 5.0},
+		ArtifactDir: t.TempDir(), Clock: pluginsdk.NewClock(0),
+	}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	ci := c.Result().Clock
+	if ci == nil {
+		t.Fatal("missing clock info")
+	}
+	if !strings.Contains(ci.Source, "completion") || strings.Contains(ci.Source, "trigger state was first seen") {
+		t.Fatalf("fallback clock source = %q", ci.Source)
+	}
+	if !strings.Contains(ci.Note, "never observed") || !strings.Contains(ci.Note, "anchored at completion") {
+		t.Fatalf("fallback clock note = %q", ci.Note)
+	}
+	if ci.ErrorMinNs != 0 || !ci.ErrorMinBounded || ci.ErrorMaxBounded || ci.ErrorMaxNs != 0 {
+		t.Fatalf("fallback clock bounds = [%d, %d] bounded=(%v,%v)", ci.ErrorMinNs, ci.ErrorMaxNs, ci.ErrorMinBounded, ci.ErrorMaxBounded)
 	}
 }
 

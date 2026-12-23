@@ -36,6 +36,7 @@ Code, fixtures and passing tests are not hardware validation.
 | scpi: generic SCPI over TCP/serial | complete | synthetic | synthetic | native | no (TCP never needed cgo; serial is pure Go since the uart split) |
 | scpi: Rigol profile | partial | synthetic | synthetic | native | no |
 | scpi: Siglent profile | partial | synthetic | synthetic | native | no |
+| scpi: Tektronix DPO2000B profile (DPO2024B) | partial | real-hardware-partial | synthetic | native | no |
 | stlink: native Go ST-Link V2 protocol (Linux usbfs or macOS IOKit) + SWD/JTAG + generic Cortex-M (ADIv5 DP/MEM-AP, SCB, FPB, DWT) + STM32 F1 and WB55 (real silicon) and F4 (simulator only) flash layers + STM32WB coprocessor FUS | partial | real-hardware-partial | real | native | no |
 | stm32dfu: native USB DFU 1.1 + ST DfuSe control transfers | complete | synthetic | synthetic | native | no |
 | telink: native SWS/SWire over UART | complete | real-hardware-partial | real | native | no (was inherited from plugins/uart on darwin) |
@@ -654,8 +655,8 @@ Code, fixtures and passing tests are not hardware validation.
 - verified:
   - IEEE 488.2 framing against an in-process simulated instrument
 - unverified:
-  - any real instrument
-  - USBTMC transport (not written)
+  - any real instrument on the generic profile
+  - TCP and serial transports against a real instrument
 
 **Rigol profile**
 
@@ -674,6 +675,53 @@ Code, fixtures and passing tests are not hardware validation.
 - unverified:
   - every model
   - waveform transfer on real firmware
+
+**Tektronix DPO2000B profile (DPO2024B)**
+
+- implementation: partial; validation: real-hardware-partial; dependency: native
+- verified:
+  - command set against the simulator
+  - phase 6 on one DPO2024B v1.56: single- and multi-channel capture (CH1-CH3 at 1,250,000 points each, CH1-CH4 at 1,000,000 points each), trigger none and single, separate analog-chN streams, CSV, plot, PNG screenshot and immediate measurements
+  - 16-bit sample-mode capture path (waveform_bits=16; low byte is zero, so no extra resolution)
+  - configure_channel writes on the DPO2024B: scale, offset, probe and coupling read back, enable/disable toggles enabled; the probe is sent before the scale so the instrument's probe-gain rescaling cannot change the requested scale
+  - SCPI.command check_error through the profile error queue: *ESR? then :ALLEv? reported event 141 for a bad coupling value and code 0 when clean; :SYSTem:ERRor? is not answered by this scope
+  - fractional channel and timebase offsets through hwlab invoke: configure_channel offset=0.2 and set_timebase offset=0.0002 sent and read back after schema-aware argument validation
+  - timebase writes: set_timebase scale=0.001 sent :HORizontal:SCAle 0.001 and read back 0.001 without changing the offset, then restored
+  - trigger writes: set_trigger sent source, slope, level and mode and read back; the level quantizes to 0.04 V at 1 V/div (0.5 -> 0.52), and slope=either is refused, leaving the trigger unchanged
+  - trigger types at the SCPI level: EDGe, PULSe, LOGic and VIDeo were accepted (EDG/PULS/LOG/VID readback) with no events; the profile exposes edge only and trigger() keeps returning the edge fields while another type is active
+  - acquire actions run, stop and force on the DPO2024B (:ACQuire:STATE? 1/0 and TRIG; force leaves it running; trigger_status keeps TRIG after stop)
+  - single-sequence completion: TRIGger:STATE? stays TRIG while the post-trigger record is acquired, so WaitDone now uses the profile AcquireDone hook (ACQuire:STATE? = 0), and the event anchor is the session time the trigger state was first seen rather than completion (fallback: completion time if never observed); a 100 ms/div single gave a full 1 s, 125,000-point record, average + single with 16-bit gave 230 distinct values, and a 200 us/div hardware single spanned 61.47-63.47 ms around a trigger seen at ~62.6 ms; fake test delays SAVE by 1 s and confirms the earlier anchor
+  - immediate measurements beyond vpp/frequency/duty/period: vmax 5.12 V, vmin -0.04 V, vavg 2.4242 V, vrms 3.56 V, rise 325 ns, fall 439 ns, positive/negative pulse width 480 us; all valid; the call leaves the immediate type set and can queue event 543 (low resolution)
+  - vrms mapping: Tektronix now maps vrms to RMS (whole-record) like Rigol/Siglent instead of CRMs; hardware: RMS 3.3701 V vs CRMs 3.4359 V on the same signal, Oscilloscope.measure vrms returned 3.3536 V and left TYPe at RMS; fake test checks the command for all three profiles
+  - screenshot over HARDCopy STARt: SAVe:IMAGe:FILEFormat PNG, HARDCopy:INKSaver OFF (read back, restored), then HARDCopy STARt; 480x234 PNG of 10,573 bytes with a black background and no USB drive attached
+  - screenshot formats: PNG is forced and the previous setting restored (BMP and TIF tested); a raw BMP hardcopy sent 224,694 bytes (480x234, 24-bit, declared size matches); TIFF hardcopy returns a valid 337,140-byte big-endian 480x234 TIFF when read with an exact TIFF-length predicate (2/2, ~1.1 s, format restored, *IDN? answered), while an idle-read QueryRaw after the TIFF bytes still wedges USBTMC; the PNG reply's trailing newline is consumed so no event 410 follows a capture
+  - binary block terminator: readBlock trims CR/LF, accepts a completed block when the terminator read times out, and strips a late terminator from the next text or block reply (unit-tested); skipping the terminator read makes the DPO2024B queue events 200 and 410, and FIONREAD is unsupported; hardware CURVe? and PNG captures leave the queue empty
+  - SCPI.query_binary: :CURVe? returned 100 bytes whose base64 and sha256 agree, and 125,000 bytes with no inline data (4 KiB limit note), a 32-byte preview and a sha256 that matched an independent raw read of the same stopped acquisition; check_error reported code 0 afterwards
+  - replay: a real four-channel 500,000-sample session replayed offline (summary and --rerun), producing four CSVs byte-identical to the originals and the same waveform measurements; no hardware
+  - long-transfer resilience: retested with the 4000-byte read cap and recovery: repeated 1 Mpoint captures 15/16 passed (8-bit 7/8, #4 failed after 7.6 s with 0 samples and recovered on probe 1; 16-bit 8/8 in 5.5-5.6 s); 1.25 Mpoint CH1-CH3 passed 3/3 (~11.2-11.4 s, 3,750,000 samples, three CSVs); 1.25 Mpoint CH1-CH4 at 1 ms/div 13/20 captures gave 5,000,000 samples and four CSVs, 7 stalled mid-channel and all recovered on probe 1 with no reset; at 200 us/div all 20 attempts requesting 1250000 read back 1000000 (coerced) and 17/20 gave 4,000,000-sample four-channel captures, 3 stalled and all recovered on probe 1 with no reset
+  - USBTMC read chunk size: a 32 KiB read entered the kernel multi-URB path (8 killed URBs, dmesg wrong MsgID, EOF mid-CURVe?); capping fileTransport.Read at 4000 bytes gave 346/348 captures across 8 sample/average, timebase and V/div configs (including 200/200 on a direct motherboard USB2 socket and 40 before a stall on a USB3-socket hub path at 480M); 4084 failed on #3 (zero/short packet), 2048 on #4 (bulk-out timeout), and a 1 ms pause still stalled at #176 in a :ACQuire:STATE? poll with empty dmesg
+  - USBTMC abort/clear recovery: on read/write error fileTransport calls USBTMC_IOCTL_ABORT_BULK_IN then USBTMC_IOCTL_CLEAR (0x5b04, 0x5b02); on a wedged DPO2024B abort returned ENOMSG while CLEAR returned 0 in ~50 ms and *IDN? answered; four 200-iteration stress runs gave 785 passing captures and 15 failures (USB3-socket hub path: 198+2; direct USB2 port 1-10: 196+4 including one :ACQuire:MODe? query failure, then 194+6; USB2 via 7-port hub 1-12.7: 197+3), all 15 recovered automatically (0.1 s *IDN? probe) with no physical reset; a 50-capture 16-bit loop with screenshot true passed 50/50 in 2.68-2.91 s (mean 2.75 s), each with screenshot.png and waveform-ch1.csv, no recovery needed
+  - USBTMC inter-chunk pacing: fileTransport now leaves a default 500 us gap after each full 4000-byte read (unix.Nanosleep; Go time.Sleep has a ~1 ms floor), configurable via HWLAB_USBTMC_CHUNK_GAP_MS in ms (0 disables, validated 0..3600000); 4-channel @ 200 us/div (1M coerced/channel): 0.5 ms gave 600/600 captures and 0 read errors in 667,938 requests (avg 13.3 s); 0.3 ms 299/300 (1/333,485), 0.4 ms 298/300 (2/332,669), 0.1/0.2 ms 1 failure per 50 each, no gap ~2.5e-4 errors/request; kernel timeouts 15/30/45 s did not prevent stalls, only delayed failure
+  - USBTMC block deadline: progress-based (advances by Timeout after each chunk); a 1,250,000-point 16-bit record (2.5 MB) completed in 6.39 s under the default 5 s timeout on the DPO2024B; an expiry between chunks calls the transport Recover hook (abort bulk-in + INITIATE_CLEAR)
+  - USBTMC buffer-size sweep (40 iterations each where reached, direct USB2 port): 4096 gave 26 passes with 14 failures all recovered; 8192 wedged unrecoverably at #7 (dmesg INITIATE_ABORT_BULK_IN/CLEAR returned 83 SPLIT_IN_PROGRESS, CLEAR_OUT_HALT EPIPE), 16384 at #11 (4x -2, wrong MsgID 153 != 2, CHECK_CLEAR_STATUS 82, then 0x83), and 32768 at #5 (broken pipe); only 4000 avoided the multi-URB path with recoverable stalls
+  - Oscilloscope.waveform at 125,000 points: single-channel statistics and 200-bucket envelope (16 ns/sample, vpp 5.16 V) and a four-channel call through the plugin API (vpp 5.12-5.20 V, 125,000 points each); the SAFE invoke path is capped at 125,000 points per channel on Tektronix (a 1,000,000-point record returned 125,000 points, 2 ns/sample, with a truncation note); before the cap a 1 Mpoint transfer took 2.54 s and the 1.25 Mpoint actual record was cut short at 5.7 s (event 410)
+  - 16-bit average waveform transfer through SINGULAR_YT: 125,000 points, 306 distinct values, full record (use waveform_bits=16 in AVErage mode; the 8-bit average transfer pads the last 20% with a flat value)
+  - acquisition modes: AVErage works after selecting the SINGULAR_YT composition; peak detect is available as COMPOSITE_ENV (PT_FMT ENV) in sample mode; ACQuire:MoDe HIRes is rejected with event 141
+  - capture acquire_mode/average_count: sets ACQuire:MoDe and ACQuire:NUMAVg (16 when average_count is omitted), restores both afterwards; with trigger single and waveform_bits=16, average counts 8, 16 and 32 gave 125,000 samples (132, 200, 318 distinct values), and a timebase/scale matrix gave full records at 200/400 us and 1 ms per division and 1-5 V/div: average/8 200us 1V (137), average/16 200us 1V (201), average/8 400us 2V (175), average/16 400us 2V (255) and average/32 1ms 1V (624), all restoring SAM/16 with a clean queue; sample mode at 200us 1/2/5V gave 16 ns/sample and 29/39/29 distinct values; with the read cap and recovery average_count 64/128/256 each passed 3/3 (6.5-6.6 s, 10.8 s, 19.3-19.4 s; 724-731/681-691/645-659 distinct values) and 512 passed 20/20 (36.4-36.7 s, 580-598 distinct values), restoring SAM/16 each time; a failed restore joins with an earlier capture error
+  - acquire_mode restore: the capture snapshots the raw vendor mode keyword and average count and restores them with SetAcquisitionRaw (keyword validated as a single SCPI token); tested with an unknown PEAK mode and average_count 32 -> restored PEAK/16, and on hardware average+single restoring SAM/16
+  - concurrency: a per-device context-aware operation lock serialises invoke methods and each multi-command sequence of a capture (the trigger wait takes it only per poll); unit tests check waveform/capture commands do not interleave, an invoke runs during a trigger wait, and a timed-out waiter never runs its command; OpenUSBTMC takes an exclusive flock so a second process gets 'device is in use by another process', verified on hardware against a lock holder
+  - coupling GND write: read back GND, flat trace (0.12 Vpp) under an AUTO sweep against 5.28 Vpp for the live DC input, then DC restored
+  - timebase delay mode: with HORizontal:DELay:MoDe 1 the offset moves the record (t0 = offset - 1 ms: -136 us -> -1136 us, +500 us -> -500 us); with mode 0 the offset reads 0 and is discarded, t0 at -200 us (10% pre-trigger); set_timebase now enables the mode before writing the offset (verified from mode 0: both commands sent, t0 -500 us)
+  - screen comparison: 1.04124 kHz, 50 % duty, 4.88 V amplitude; CSV base levels 5.00/0.12 V, 1.04153 kHz, 50.0 % duty; no instrument events
+- unverified:
+  - other DPO2000B models and options
+  - CH1-CH4 at 1.25 Mpoints at timebases faster than 1 ms/div (at 200 us/div record length coerces to 1,000,000; 1 ms/div verified)
+  - deep memory beyond 1.25 Mpoints
+  - trigger types other than edge through the plugin (the instrument accepts PULSe/LOGic/VIDeo; the profile exposes edge only and trigger() does not report the active type)
+  - peak-detect envelope decoding (COMPOSITE_ENV min/max pairs are available but not decoded)
+  - TIFF hardcopy is not exposed by the profile (PNG-only; raw read works only with an exact end predicate; idle QueryRaw still wedges)
+  - capture-level channel errors are dropped by the SDK stop path, so a session that loses a channel reports status complete with fewer streams (seen in the 1.25 Mpoint four-channel loop)
+  - intermittent USBTMC stalls: 32 KiB reads wedged with a wrong MsgID (255 != 2) and EOF; with the 4000-byte read cap and abort/CLEAR recovery the device recovered after all 15 failures in four 200-iteration runs (USB3-socket hub path 198+2; direct USB2 port 1-10 196+4 then 194+6; USB2 via 7-port hub 1-12.7 197+3); a default 0.5 ms inter-chunk gap gave 600/600 4-channel @ 200 us/div captures with 0 errors in 667,938 requests, but a timed-out capture or query still fails and must be retried; buffer sizes 4096 (26/40, 14/14 recovered) and 8192/16384/32768 (unrecoverable SPLIT_IN_PROGRESS/broken pipe at #7/#11/#5) were swept; longer runs and other error modes are untested
 
 ### stlink — ST-LINK/V2 (V2J39S7) native SWD + generic Cortex-M + STM32 F1 flash (real) and F4 flash (simulated)
 

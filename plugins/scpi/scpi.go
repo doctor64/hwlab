@@ -28,8 +28,8 @@ const (
 	// HostsEnv lists instruments as comma-separated name=address pairs, e.g.
 	// "scope=tcp://192.168.1.50,psu=serial:/dev/ttyUSB1@9600".
 	HostsEnv = "HWLAB_SCPI_HOSTS"
-	// FakeEnv ("rigol" or "siglent") offers an in-process SYNTHETIC oscilloscope
-	// for demos and fixtures.
+	// FakeEnv ("rigol", "siglent" or "tektronix") offers an in-process SYNTHETIC
+	// oscilloscope for demos and fixtures.
 	FakeEnv = "HWLAB_SCPI_FAKE"
 )
 
@@ -54,6 +54,10 @@ type Plugin struct {
 
 	mu   sync.Mutex
 	devs map[string]*device
+	// life serialises open/close and transient connection establishment per
+	// device id. It is separate from dev.op, which serialises instrument
+	// operations on an already open device.
+	life map[string]*sync.Mutex
 }
 
 type device struct {
@@ -64,9 +68,39 @@ type device struct {
 	scope *scpi.Scope
 	opts  options
 
+	// op serialises each instrument operation of this device so two invokes
+	// or a capture and an invoke cannot interleave commands of a multi-command
+	// sequence. It is context-aware: a waiter whose caller has gone away does
+	// not run its command later.
+	op  *opLock
 	mu  sync.Mutex // guards cap
 	cap *capture
 }
+
+// opLock is a context-aware mutex.
+type opLock struct{ ch chan struct{} }
+
+func newOpLock() *opLock { return &opLock{ch: make(chan struct{}, 1)} }
+
+// Lock waits for the lock or for ctx. It returns nil only while ctx is still
+// live: a caller that timed out while waiting never gets the lock.
+func (l *opLock) Lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case l.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-l.ch
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *opLock) Unlock() { <-l.ch }
 
 // New returns the plugin for the host's instruments.
 func New() *Plugin {
@@ -90,7 +124,7 @@ func New() *Plugin {
 
 // NewWith injects instrument enumeration and connection.
 func NewWith(l Lister, o Opener) *Plugin {
-	return &Plugin{list: l, open: o, devs: map[string]*device{}}
+	return &Plugin{list: l, open: o, devs: map[string]*device{}, life: map[string]*sync.Mutex{}}
 }
 
 func defaultOpen(e Entry, timeout time.Duration) (scpi.Transport, error) {
@@ -218,6 +252,17 @@ func (p *Plugin) device(id string) *device {
 	return p.devs[id]
 }
 
+func (p *Plugin) lifecycle(id string) *sync.Mutex {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.life[id]
+	if l == nil {
+		l = &sync.Mutex{}
+		p.life[id] = l
+	}
+	return l
+}
+
 // connect opens the transport, identifies the instrument and picks a profile.
 func (p *Plugin) connect(e Entry, o options) (*device, error) {
 	tr, err := p.open(e, o.timeout)
@@ -236,15 +281,39 @@ func (p *Plugin) connect(e Entry, o options) (*device, error) {
 		pr, ok := scpi.ProfileByID(o.profile)
 		if !ok {
 			_ = inst.Close()
-			return nil, status.Errorf(codes.InvalidArgument, "profile %q: want rigol, siglent or generic", o.profile)
+			return nil, status.Errorf(codes.InvalidArgument, "profile %q: want rigol, siglent, tektronix or generic", o.profile)
 		}
 		prof = pr
 	}
-	return &device{id: e.ID, entry: e, inst: inst, idn: idn, scope: scpi.NewScope(inst, prof, o.channels), opts: o}, nil
+	if len(prof.WaveformWidths) > 0 {
+		// WaveformWidths[0] is the profile default (8 for Tektronix). Copy the
+		// profile: profiles are shared singletons and the width is per device.
+		cp := *prof
+		if o.waveformBits == 0 {
+			cp.WaveformBits = prof.WaveformWidths[0]
+		} else {
+			supported := false
+			for _, w := range prof.WaveformWidths {
+				if w == o.waveformBits {
+					supported = true
+				}
+			}
+			if !supported {
+				_ = inst.Close()
+				return nil, status.Errorf(codes.InvalidArgument, "waveform_bits %d is not supported by the %s profile", o.waveformBits, prof.ID)
+			}
+			cp.WaveformBits = o.waveformBits
+		}
+		prof = &cp
+	} else if o.waveformBits != 0 {
+		_ = inst.Close()
+		return nil, status.Errorf(codes.InvalidArgument, "waveform_bits %d is not supported by the %s profile", o.waveformBits, prof.ID)
+	}
+	return &device{id: e.ID, entry: e, inst: inst, idn: idn, scope: scpi.NewScope(inst, prof, o.channels), opts: o, op: newOpLock()}, nil
 }
 
 // OpenDevice implements pluginsdk.Plugin.
-func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
+func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) error {
 	e, err := p.find(id)
 	if err != nil {
 		return err
@@ -253,35 +322,75 @@ func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) er
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if o.profile != "" {
+		if _, ok := scpi.ProfileByID(o.profile); !ok {
+			return status.Errorf(codes.InvalidArgument, "profile %q: want rigol, siglent, tektronix or generic", o.profile)
+		}
+	}
+	life := p.lifecycle(id)
+	life.Lock()
+	defer life.Unlock()
+
+	// Close an existing transport before opening its replacement: the USBTMC
+	// device node holds an exclusive flock, so the old fd must be closed
+	// before OpenUSBTMC can open the same node again.
+	p.mu.Lock()
+	old := p.devs[id]
+	p.mu.Unlock()
+	if old != nil {
+		if err := old.op.Lock(ctx); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		p.mu.Lock()
+		if p.devs[id] == old {
+			delete(p.devs, id)
+		}
+		p.mu.Unlock()
+		_ = old.inst.Close()
+		old.op.Unlock()
+	}
+
 	d, err := p.connect(e, o)
 	if err != nil {
 		return err
 	}
 	p.mu.Lock()
-	old := p.devs[id]
 	p.devs[id] = d
 	p.mu.Unlock()
-	if old != nil {
-		_ = old.inst.Close()
-	}
 	return nil
 }
 
 // CloseDevice implements pluginsdk.Plugin.
-func (p *Plugin) CloseDevice(_ context.Context, id string) error {
+func (p *Plugin) CloseDevice(ctx context.Context, id string) error {
+	life := p.lifecycle(id)
+	life.Lock()
+	defer life.Unlock()
+
 	p.mu.Lock()
 	d := p.devs[id]
-	delete(p.devs, id)
 	p.mu.Unlock()
-	if d != nil {
-		return d.inst.Close()
+	if d == nil {
+		return nil
 	}
-	return nil
+	if err := d.op.Lock(ctx); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	defer d.op.Unlock()
+	err := d.inst.Close()
+	p.mu.Lock()
+	if p.devs[id] == d {
+		delete(p.devs, id)
+	}
+	p.mu.Unlock()
+	return err
 }
 
 // lease returns the open device, or opens one for the duration of a single
 // call so that `hwlab invoke` works without a prior open.
 func (p *Plugin) lease(id string, cfg map[string]any) (*device, func(), error) {
+	life := p.lifecycle(id)
+	life.Lock()
+	defer life.Unlock()
 	if d := p.device(id); d != nil {
 		return d, func() {}, nil
 	}
@@ -302,17 +411,18 @@ func (p *Plugin) lease(id string, cfg map[string]any) (*device, func(), error) {
 
 // options are the device-level settings.
 type options struct {
-	timeout  time.Duration
-	profile  string
-	channels int
+	timeout      time.Duration
+	profile      string
+	channels     int
+	waveformBits int
 }
 
 // deviceKeys and captureKeys are the settings of the plugin. The core hands the
 // same configuration map to open and to capture, so each side tolerates the
 // other's keys, but a key in neither set is a typo.
 var (
-	deviceKeys  = []string{"timeout_ms", "profile", "channel_count"}
-	captureKeys = []string{"channels", "trigger", "trigger_timeout_s", "screenshot", "waveform"}
+	deviceKeys  = []string{"timeout_ms", "profile", "channel_count", "waveform_bits"}
+	captureKeys = []string{"channels", "trigger", "trigger_timeout_s", "screenshot", "waveform", "acquire_mode", "average_count"}
 )
 
 func knownKey(k string) bool {
@@ -360,6 +470,14 @@ func parseOptions(cfg map[string]any) (options, error) {
 		o.profile = strings.ToLower(s)
 	} else if _, present := cfg["profile"]; present {
 		return o, fmt.Errorf("profile must be a string")
+	}
+	if v, ok, err := optNumber(cfg, "waveform_bits"); err != nil {
+		return o, err
+	} else if ok {
+		if v != 8 && v != 16 {
+			return o, fmt.Errorf("waveform_bits %v: want 8 or 16", v)
+		}
+		o.waveformBits = int(v)
 	}
 	return o, nil
 }

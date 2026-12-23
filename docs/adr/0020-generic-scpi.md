@@ -4,11 +4,14 @@ Status: accepted
 
 ## Context
 
-Bench oscilloscopes (Rigol, Siglent, and others later) share one transport and
-message layer, SCPI over TCP, serial or USBTMC, but differ in channel naming,
-waveform transfer and screenshot commands. Writing a driver per vendor would
-repeat the transport, framing and safety logic. No instrument is attached to
-the development host, so nothing here has met a real instrument.
+Bench oscilloscopes (Rigol, Siglent, Tektronix, and others later) share one
+transport and message layer, SCPI over TCP, serial or USBTMC, but differ in
+channel naming, waveform transfer and screenshot commands. Writing a driver per
+vendor would repeat the transport, framing and safety logic. At the time this
+ADR was written no instrument was attached. A DPO2024B was later used for phase
+0 command and waveform checks and phase 6 capture validation
+(docs/notes/scpi-tektronix-dso20xx.md,
+docs/notes/scpi-dpo2024b-results.md).
 
 ## Decision
 
@@ -23,14 +26,21 @@ the development host, so nothing here has met a real instrument.
   `generic` profile has none, so an unknown instrument still gets raw SCPI and
   refuses scope calls with `FailedPrecondition`.
 - **Profiles are data.** A `Profile` is a table of command templates plus two
-  functions (waveform decode, screenshot). `Rigol` (DS1000Z family) and
-  `Siglent` (SDS1000X-E family) are selected from `*IDN?` or forced with the
-  `profile` config key. Adding a vendor means adding a profile, not a plugin.
-- **Both profiles are UNVALIDATED.** A web search for the command sets returned
-  contradictory channel naming (Siglent `C1` versus `CHAN1`), so the choices in
-  the profiles are from public programming guides and are flagged
-  `Validated=false`. `identify`, stream attributes and artifact metadata carry
-  `profile_validated=false` until a real instrument runs them.
+  functions (waveform decode, screenshot). `Rigol` (DS1000Z family), `Siglent`
+  (SDS1000X-E family) and `Tektronix` (DPO2000B family, DPO2024B) are selected
+  from `*IDN?` or forced with the `profile` config key. Adding a vendor means
+  adding a profile, not a plugin.
+- **Validation varies by profile.** A web search for the command sets returned
+  contradictory channel naming (Siglent `C1` versus `CHAN1`), so Rigol and
+  Siglent remain unvalidated end to end and are flagged `Validated=false`. The
+  Tektronix DPO2000B profile has partial hardware validation: single- and
+  multi-channel capture (CH1-CH4; CH1-CH3 at 1.25 Mpoints, CH1-CH4 at 1 Mpoint)
+  with trigger none and single, CSV, plot, screenshot and immediate measurements
+  on one DPO2024B v1.56. Other DPO2000B models/options and deep memory remain
+  unverified; 16-bit sample mode has a zero low byte, while 16-bit averaging
+  through SINGULAR_YT gives real sub-LSB resolution (the 8-bit average
+  transfer pads the last 20% of the record). Synthetic fake sessions never report a profile
+  as validated, even when the real profile has hardware evidence.
 - **Safety.** Reads (`query`, `query_binary`, `channels`, `timebase`, `trigger`,
   `trigger_status`, `measure`, `waveform`) are SAFE. Anything that changes the
   instrument (`command`, `configure_channel`, `set_timebase`, `set_trigger`,
@@ -45,18 +55,23 @@ the development host, so nothing here has met a real instrument.
   LAN/VXI-11/mDNS discovery is not implemented.
 - **Capture is acquire-and-export, like Saleae, not a stream.** `trigger:
   single` arms the instrument and polls for a trigger (failing on timeout);
-  `none` reads whatever the instrument holds. Each channel becomes `AnalogBatch`
-  events (`CH<n>`, volts, sample period from the time axis, chunks of at most
-  50 000 samples) and a `waveform-chN.csv` artifact; `screenshot: true` adds an
-  image. Full waveforms are never returned from `Invoke`; the `waveform` method
-  returns statistics and a min/max envelope of at most 1000 buckets.
+  `none` reads whatever the instrument holds. Each channel becomes its own
+  analog stream `analog-chN` (one stream per channel, not merged) of
+  `AnalogBatch` events (`CH<n>`, volts, sample period from the time axis,
+  chunks of at most 50 000 samples) and a `waveform-chN.csv` artifact;
+  `screenshot: true` adds an image. Full waveforms are never returned from
+  `Invoke`; the `waveform` method returns statistics and a min/max envelope of
+  at most 1000 buckets.
 - **Honest clocks.** The instrument reports no acquisition timestamp. For
-  `single` the event time is the host time the trigger was first seen plus the
-  trace time axis; the lower error bound is the poll interval plus a measured
-  transfer round trip and the upper bound is not claimed. For `none` the
-  acquisition happened at an unknown earlier time. The instrument's time base
-  accuracy was not checked.
-- **Synthetic fake.** `HWLAB_SCPI_FAKE=rigol|siglent` offers the in-process
+  `single` the event time is the host time the trigger state was first seen
+  plus the trace time axis; the stamp is not early, and the late-side bound is
+  not claimed because the trigger may have fired between two status polls and
+  the instrument's reporting latency was not measured. If the trigger state is
+  never observed (a fast sequence already complete at the first poll), the
+  anchor falls back to the completion time and the clock source and note say
+  so. For `none` the acquisition happened at an unknown earlier time. The
+  instrument's time base accuracy was not checked.
+- **Synthetic fake.** `HWLAB_SCPI_FAKE=rigol|siglent|tektronix` offers the in-process
   `internal/scpi.Fake` as device `fake-<profile>`. It speaks each profile's
   commands (1 kHz sine, 1200 points, trigger state machine, screenshots, an
   error queue) and is labelled synthetic everywhere. It exists to test the
@@ -68,9 +83,10 @@ the development host, so nothing here has met a real instrument.
 - The same core capture/session abstraction now carries a PPK2 live stream, a
   Saleae export, a packet capture and an oscilloscope acquire-and-export with
   no scope-specific code in the core.
-- When a real Rigol or Siglent is available, the work is to run the profile,
-  correct it (likely the Siglent channel naming and waveform scaling), and flip
-  `Validated`. Waveforms longer than the screen memory (Rigol `RAW` mode with
-  `:RUN`/`:STOP` paging, Siglent `WAV:MAXP`) are not implemented.
+- Rigol and Siglent still need a complete hardware run; their command sets and
+  waveform scaling are the likely corrections. The Tektronix profile still
+  needs other DPO2000B models/options. Waveforms longer than the screen memory
+  (Rigol `RAW` mode with `:RUN`/`:STOP` paging, Siglent `WAV:MAXP`, Tektronix
+  deep memory) are not implemented.
 - A PicoScope will not use SCPI; it will share the `AnalogCapture` stream and
   CSV/analog-event conventions, not the `Oscilloscope` command layer.
