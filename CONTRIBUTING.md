@@ -20,13 +20,16 @@ experimenting so your own sessions are untouched.
    the core talks capabilities. If the core needs something a plugin cannot
    express, extend the protocol instead.
 2. **Protocol changes are additive** (`plugin.proto`), keep `ProtocolVersion`
-   unless the change is breaking, and are accompanied by an ADR if they alter
+   unless the change is breaking or a core and a plugin of different builds
+   would not be safe together, and are accompanied by an ADR if they alter
    the contract's meaning.
 3. **High-rate data is batched** — never one message per sample, and never
    returned raw over MCP.
 4. **Timestamps are int64 ns on the session timeline** (see ARCHITECTURE §5).
 5. **Dangerous operations are declared** (`dangerous_config_keys`,
-   `MethodSpec.danger`) and bounded inside the plugin as well.
+   `MethodSpec.danger`) and bounded inside the plugin as well. A plugin whose
+   configuration can be dangerous through a value, a default or an alias
+   implements `pluginsdk.ConfigPreparer`.
 6. **Hardware code needs a hardware-free test**: put the wire protocol in a
    pure package (`plugins/ppk2/protocol`) and test it with a simulated port or
    recorded bytes. CI has no hardware.

@@ -14,6 +14,7 @@ package nrf802154
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/faronov/hwlab/internal/decode"
 	"github.com/faronov/hwlab/internal/progarg"
+	"github.com/faronov/hwlab/internal/serialio"
 	"github.com/faronov/hwlab/internal/usbserial"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/plugins/nrf802154/protocol"
@@ -186,10 +188,7 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 	}
 	var out []*pluginv1.Device
 	for _, i := range use {
-		id := i.SerialNumber
-		if id == "" {
-			id = filepath.Base(i.Name)
-		}
+		id := portID(i)
 		props := map[string]string{"port": i.Name, "vid": i.VID, "pid": i.PID, "product": i.Product, "confirmed": fmt.Sprint(isSniffer(i))}
 		if !isSniffer(i) {
 			props["candidate"] = "true"
@@ -208,10 +207,7 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 		})
 	}
 	for _, i := range loaders {
-		id := i.SerialNumber
-		if id == "" {
-			id = filepath.Base(i.Name)
-		}
+		id := portID(i)
 		out = append(out, &pluginv1.Device{
 			Id: id, Name: "nRF52 Open DFU bootloader (USB serial DFU)", Serial: i.SerialNumber, Transport: "usb-serial",
 			Capabilities: caps(pluginv1.CapFlashProgramming),
@@ -221,20 +217,38 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 	return out, nil
 }
 
-// resolvePort maps a device id (serial number, tty name) or an explicit
-// "port" config value to a serial port path.
+// portID is the device id of a port: its USB serial number, or the tty name of
+// a device without one.
+func portID(i usbserial.Info) string {
+	if i.SerialNumber != "" {
+		return i.SerialNumber
+	}
+	return filepath.Base(i.Name)
+}
+
+// resolvePort maps a device id (serial number, tty name) to its serial port.
+// A "port" config value picks one of the ports of that device; the port of
+// another device is refused, since port names move between boards.
 func (p *Plugin) resolvePort(id string, cfg map[string]any) (string, error) {
-	if s, ok := cfg["port"].(string); ok && s != "" {
-		return s, nil
+	want, isStr := cfg["port"].(string)
+	if cfg["port"] != nil && !isStr {
+		return "", status.Error(codes.InvalidArgument, "port must be a string")
 	}
 	infos, err := p.list()
 	if err != nil {
 		return "", err
 	}
+	var own []string
 	for _, i := range usbserial.Match(infos, nordicVID, "") {
-		if i.SerialNumber == id || filepath.Base(i.Name) == id || i.Name == id {
-			return i.Name, nil
+		if portID(i) == id {
+			if want == "" || serialio.SamePort(want, i.Name) {
+				return i.Name, nil
+			}
+			own = append(own, i.Name)
 		}
+	}
+	if len(own) > 0 {
+		return "", status.Errorf(codes.InvalidArgument, "port %s does not belong to the selected device %q (its port is %s); drop `port` or select the other device", want, id, strings.Join(own, ", "))
 	}
 	return "", status.Errorf(codes.NotFound, "sniffer %q not found; is it plugged in? (hwlab devices)", id)
 }
@@ -261,10 +275,16 @@ func ValidateChannel(v any) (int, error) {
 	return 0, fmt.Errorf("channel %v out of range [%d,%d]", v, MinChannel, MaxChannel)
 }
 
-// OpenDevice implements pluginsdk.Plugin; it validates configuration only.
+// OpenDevice implements pluginsdk.Plugin; it validates configuration only
+// (a given port included).
 func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
 	if v, ok := cfg["channel"]; ok {
 		if _, err := ValidateChannel(v); err != nil {
+			return err
+		}
+	}
+	if _, ok := cfg["port"]; ok {
+		if _, err := p.resolvePort(id, cfg); err != nil {
 			return err
 		}
 	}
@@ -282,9 +302,29 @@ func (p *Plugin) CloseDevice(_ context.Context, id string) error {
 	return nil
 }
 
-func (p *Plugin) openSniffer(port string) (*protocol.Device, error) {
-	d, err := protocol.Open(p.open, port)
-	if err != nil {
+// checkOwner makes sure, after port was opened, that its name still belongs to
+// the device: names move when USB re-enumerates.
+func (p *Plugin) checkOwner(id, port string) error {
+	_, err := p.resolvePort(id, map[string]any{"port": port})
+	return err
+}
+
+func (p *Plugin) openSniffer(id, port string) (*protocol.Device, error) {
+	var moved error
+	d, err := protocol.Open(func(name string) (usbserial.Port, error) {
+		sp, err := p.open(name)
+		if err != nil {
+			return nil, err
+		}
+		if moved = p.checkOwner(id, port); moved != nil {
+			return nil, errors.Join(moved, sp.Close())
+		}
+		return sp, nil
+	}, port)
+	switch {
+	case moved != nil:
+		return nil, moved
+	case err != nil:
 		return nil, status.Errorf(codes.Unavailable,
 			"open %s: %v (is another program, e.g. ModemManager or Wireshark, holding the port? are you in the dialout group?)", port, err)
 	}

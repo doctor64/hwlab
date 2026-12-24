@@ -209,7 +209,7 @@ func TestOpenDeviceErrors(t *testing.T) {
 	if err := p.OpenDevice(ctx, "ttyACM0", map[string]any{"baud": -1.0}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("bad baud: %v", err)
 	}
-	if err := p.OpenDevice(ctx, "x", map[string]any{"path": "/dev/missing"}); status.Code(err) != codes.Unavailable {
+	if err := p.OpenDevice(ctx, "/dev/missing", nil); status.Code(err) != codes.Unavailable {
 		t.Errorf("open failure: %v", err)
 	}
 	if err := p.OpenDevice(ctx, "ttyACM0", map[string]any{"baud": 57600.0}); err != nil {
@@ -571,5 +571,65 @@ func TestPreview(t *testing.T) {
 	}
 	if got := preview([]byte(strings.Repeat("a", 40)), 8); got != `"aaaaaaaa"…` {
 		t.Errorf("truncated preview %s", got)
+	}
+}
+
+// A path moves between boards when USB re-enumerates, so it may only confirm
+// the port of the selected device. Registered virtual ports are devices.
+func TestPathOfAnotherDeviceIsRefused(t *testing.T) {
+	fp := newFakePort(DefaultMode())
+	var opened []string
+	p := NewWith(func() ([]Info, error) {
+		return append([]Info{{Path: "/dev/ttyUSB0", USB: true, Serial: "A"}, {Path: "/dev/ttyUSB1", USB: true, Serial: "B"}},
+			parseExtraPorts("pty0=/dev/pts/5")...), nil
+	}, func(path string, _ Mode) (Port, error) { opened = append(opened, path); return fp, nil })
+	ctx := context.Background()
+	other := map[string]any{"path": "/dev/ttyUSB1"}
+	if err := p.OpenDevice(ctx, "ttyUSB0", other); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("open: %v", err)
+	}
+	if _, _, err := invoke(t, p, "ttyUSB0", "write", map[string]any{"path": "/dev/pts/5", "data": "x"}, nil); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("write: %v", err)
+	}
+	if _, _, err := p.StartCapture(ctx, pluginsdk.CaptureRequest{DeviceID: "ttyUSB0", Config: other, Clock: pluginsdk.NewClock(0)}, pluginsdk.NewTestSink(8)); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("capture: %v", err)
+	}
+	if len(opened) != 0 {
+		t.Errorf("opened %v", opened)
+	}
+	for id, path := range map[string]string{"ttyUSB1": "/dev/ttyUSB1", "pty0": "/dev/pts/5"} {
+		if err := p.OpenDevice(ctx, id, map[string]any{"path": path}); err != nil {
+			t.Errorf("%s: %v", id, err)
+		}
+	}
+}
+
+// The core selects a port by the listing; the name may belong to another board
+// by the time it is opened, or while it is opened.
+func TestPortThatMovedIsRefused(t *testing.T) {
+	serial := "A"
+	var fp *fakePort
+	p := NewWith(func() ([]Info, error) {
+		return []Info{{Path: "/dev/ttyUSB0", USB: true, VID: "10c4", PID: "ea60", Serial: serial}}, nil
+	},
+		func(string, Mode) (Port, error) { serial = "B"; fp = newFakePort(DefaultMode()); return fp, nil })
+	if _, err := p.ListDevices(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := invoke(t, p, "ttyUSB0", "write", map[string]any{"data": "x"}, nil); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("moved during the open: %v", err)
+	}
+	if fp.sent() != "" || !fp.isClosed() {
+		t.Error("the other board was written to or stays open")
+	}
+	fp = nil
+	if err := p.OpenDevice(context.Background(), "ttyUSB0", nil); status.Code(err) != codes.FailedPrecondition || fp != nil {
+		t.Errorf("moved since the listing: %v", err)
+	}
+	if _, err := p.ListDevices(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OpenDevice(context.Background(), "ttyUSB0", nil); err != nil {
+		t.Errorf("listed again: %v", err)
 	}
 }

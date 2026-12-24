@@ -5,6 +5,7 @@ package capture
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/faronov/hwlab/internal/artifact"
 	"github.com/faronov/hwlab/internal/plugin"
@@ -99,6 +102,9 @@ type Run struct {
 }
 
 type runTarget struct {
+	// id names the capture on the wire. It is unique in the plugin process,
+	// which other runs share; the alias is for display.
+	id       string
 	nsamples atomic.Uint64
 	Target
 	capture   session.CaptureMeta
@@ -108,6 +114,8 @@ type runTarget struct {
 	streamErr error
 	startedNs int64
 	opened    bool
+	requested bool // a start was sent: the plugin may be capturing
+	startErr  error
 	declared  map[string]*pluginv1.StreamInfo
 }
 
@@ -136,7 +144,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 			r.controls = append(r.controls, t)
 			continue
 		}
-		r.targets = append(r.targets, &runTarget{Target: t, writers: map[string]*streamState{}, edgeOnly: map[string]*streamState{}})
+		r.targets = append(r.targets, &runTarget{id: rand.Text() + "/" + t.Alias, Target: t, writers: map[string]*streamState{}, edgeOnly: map[string]*streamState{}})
 	}
 
 	sess.Update(func(m *session.Meta) {
@@ -168,7 +176,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 		})
 	}
 	if err := g.Wait(); err != nil {
-		r.abort()
+		err = errors.Join(err, r.abort(err))
 		for i, t := range r.controls {
 			if opened[i].Load() {
 				_ = t.Backend.CloseDevice(context.Background(), t.DeviceID)
@@ -195,7 +203,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 			}
 			reqNs := r.now()
 			req := &pluginv1.StartCaptureRequest{
-				DeviceId: t.DeviceID, CaptureId: t.Alias, SessionTimeNs: reqNs,
+				DeviceId: t.DeviceID, CaptureId: t.id, SessionTimeNs: reqNs,
 				DurationNs: int64(opts.Duration), ArtifactDir: dir,
 			}
 			if cfg, err := structFromMap(t.Config); err != nil {
@@ -203,9 +211,11 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 			} else {
 				req.Config = cfg
 			}
+			t.requested = true
 			resp, err := t.Backend.StartCapture(gctx, req)
 			if err != nil {
-				return fmt.Errorf("start capture %s: %w", t.Alias, err)
+				t.startErr = fmt.Errorf("start capture %s: %w", t.Alias, err)
+				return t.startErr
 			}
 			t.startedNs = resp.GetStartedSessionNs() + t.ClockOffsetNs
 			t.capture = session.CaptureMeta{ID: t.Alias, Alias: t.Alias, StartedNs: t.startedNs, RequestNs: reqNs}
@@ -219,7 +229,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 	}
 	close(barrier)
 	if err := g.Wait(); err != nil {
-		r.abort()
+		err = errors.Join(err, r.abort(err))
 		r.closeControls(context.Background())
 		return nil, err
 	}
@@ -237,7 +247,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := t.Backend.StreamEvents(ctx, t.Alias, func(b *pluginv1.EventBatch) error {
+			err := t.Backend.StreamEvents(ctx, t.id, func(b *pluginv1.EventBatch) error {
 				if b.GetDroppedBatches() > 0 {
 					t.capture.Dropped += b.GetDroppedBatches()
 					r.addEvent(timeline.Event{TimestampNs: r.now(), SourceID: t.Alias, DeviceID: t.DeviceID, Type: "warning",
@@ -395,18 +405,54 @@ func (r *Run) addEvent(e timeline.Event) {
 	r.events.Add(1)
 }
 
-func (r *Run) abort() {
+// abortTimeout bounds the cleanup of a failed start (a power supply that has
+// to be reopened to switch it off takes a few seconds).
+const abortTimeout = 15 * time.Second
+
+// abort undoes a failed start whose first error is known to the caller: it
+// stops every capture that was asked to start, also one that never answered,
+// closes the devices, and returns everything else that went wrong.
+func (r *Run) abort(first error) error {
 	r.cancel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), abortTimeout)
 	defer cancel()
-	for _, t := range r.targets {
-		if t.capture.ID != "" {
-			_, _ = t.Backend.StopCapture(ctx, t.Alias)
-		}
-		if t.opened {
-			_ = t.Backend.CloseDevice(ctx, t.DeviceID)
-		}
+	errs := make([]error, len(r.targets))
+	var wg sync.WaitGroup
+	for i, t := range r.targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			answered := t.startErr != nil && !cancelled(t.startErr)
+			if answered && !errors.Is(first, t.startErr) {
+				errs[i] = t.startErr
+			}
+			if t.requested {
+				res, err := t.Backend.StopCapture(ctx, t.id, true)
+				switch msg := res.GetError(); {
+				case err != nil && status.Code(err) != codes.NotFound: // not found: it never started
+					errs[i] = errors.Join(errs[i], unconfirmed(t.Alias, err))
+				case msg != "" && !answered:
+					errs[i] = fmt.Errorf("start capture %s: %s", t.Alias, msg)
+				}
+			}
+			if t.opened {
+				if err := t.Backend.CloseDevice(ctx, t.DeviceID); err != nil && !errors.Is(err, plugin.ErrCrashed) {
+					errs[i] = errors.Join(errs[i], fmt.Errorf("close %s: %w", t.Alias, err))
+				}
+			}
+		}()
 	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func cancelled(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// unconfirmed reports a stop that got no answer.
+func unconfirmed(alias string, err error) error {
+	return fmt.Errorf("stop %s: %w; whether its device is still active or powered is unknown", alias, err)
 }
 
 // Stop ends all captures, collects artifacts, closes devices and finalises
@@ -433,12 +479,15 @@ func (r *Run) stop(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := t.Backend.StopCapture(ctx, t.Alias)
+			res, err := t.Backend.StopCapture(ctx, t.id, false)
 			if err != nil {
-				addErr(fmt.Errorf("stop %s: %w", t.Alias, err))
+				addErr(unconfirmed(t.Alias, err))
 				return
 			}
 			results[i] = res
+			if msg := res.GetError(); msg != "" {
+				addErr(fmt.Errorf("capture %s: %s", t.Alias, msg))
+			}
 		}()
 	}
 	wg.Wait()

@@ -327,21 +327,16 @@ func (a *App) resolveTargets(ctx context.Context, spec RunSpec) ([]capture.Targe
 				return nil, fmt.Errorf("device %q (%s, %q) lacks required capability %s (has: %v)", ds.Alias, d.ID, d.Name, req, d.Capabilities)
 			}
 		}
-		var danger []string
-		for _, k := range b.Info().GetDangerousConfigKeys() {
-			if _, ok := ds.Config[k]; ok {
-				danger = append(danger, k)
-			}
+		use := pluginv1.ConfigUse_CONFIG_USE_CAPTURE
+		if control {
+			use = pluginv1.ConfigUse_CONFIG_USE_CONTROL
 		}
-		if len(danger) > 0 {
-			sort.Strings(danger)
-			act := policy.Action{Kind: policy.KindConfig, Plugin: ds.Plugin, Device: d.LocalID, ConfigKeys: danger}
-			if err := a.Policy.Authorize(act, spec.Confirm); err != nil {
-				return nil, fmt.Errorf("device %q: %w", ds.Alias, err)
-			}
+		cfg, err := a.prepareConfig(ctx, b, d, ds.Config, use, spec.Confirm)
+		if err != nil {
+			return nil, fmt.Errorf("device %q: %w", ds.Alias, err)
 		}
 		targets = append(targets, capture.Target{Alias: ds.Alias, PluginID: ds.Plugin, DeviceID: d.LocalID, DeviceName: d.Name,
-			Capabilities: d.Capabilities, Backend: b, Config: ds.Config, ClockOffsetNs: ds.ClockOffsetNs, Control: control})
+			Capabilities: d.Capabilities, Backend: b, Config: cfg, ClockOffsetNs: ds.ClockOffsetNs, Control: control})
 	}
 	return targets, nil
 }

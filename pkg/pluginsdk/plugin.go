@@ -7,6 +7,7 @@ package pluginsdk
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
@@ -30,10 +31,17 @@ type CaptureStart struct {
 	Streams []*pluginv1.StreamInfo
 }
 
+// ErrStopped is the cancellation cause (context.Cause) of a capture that ended
+// as its owner wanted: stopped after its start had been delivered, or its
+// duration has passed. With any other cause (the start was abandoned, the core
+// is gone) nothing that the capture switched on may stay on.
+var ErrStopped = errors.New("capture stopped by its owner")
+
 // Capture is a running capture. Workers must stop when the context passed to
 // StartCapture is cancelled.
 type Capture interface {
-	// Wait blocks until all workers have exited.
+	// Wait blocks until all workers have exited. Its error fails the run,
+	// unless it only says that the context was cancelled; the result is kept.
 	Wait() error
 	// Result is called once, after Wait, and reports artifacts and stats.
 	Result() *pluginv1.StopCaptureResponse
@@ -49,6 +57,35 @@ type Plugin interface {
 	// until ctx is cancelled. ctx outlives the RPC.
 	StartCapture(ctx context.Context, req CaptureRequest, sink *Sink) (Capture, *CaptureStart, error)
 	Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error)
+}
+
+// ConfigPreparer is implemented by plugins whose configuration can be
+// dangerous through its values, defaults or aliases and not only through the
+// presence of a key: a power supply whose "mode: source" energizes the target.
+// PrepareConfig must not touch the device. It validates cfg for the intended
+// use, and returns the configuration the plugin will really use together with
+// every effect the user has to confirm. Preparing the returned configuration again must return the
+// same. Without it, the keys declared in PluginInfo.dangerous_config_keys that
+// are present in cfg are the dangers.
+type ConfigPreparer interface {
+	PrepareConfig(ctx context.Context, deviceID string, cfg map[string]any, use pluginv1.ConfigUse) (*PreparedConfig, error)
+}
+
+// PreparedConfig is the result of ConfigPreparer.PrepareConfig.
+type PreparedConfig struct {
+	Config  map[string]any
+	Dangers []*pluginv1.ConfigDanger
+}
+
+// DeclaredDangers lists the keys of cfg the plugin declares dangerous.
+func DeclaredDangers(info *pluginv1.PluginInfo, cfg map[string]any) []*pluginv1.ConfigDanger {
+	var out []*pluginv1.ConfigDanger
+	for _, k := range info.GetDangerousConfigKeys() {
+		if _, ok := cfg[k]; ok {
+			out = append(out, &pluginv1.ConfigDanger{Key: k})
+		}
+	}
+	return out
 }
 
 // Clock converts the plugin monotonic clock to session timeline nanoseconds.
