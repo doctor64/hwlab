@@ -115,8 +115,9 @@ func (r *Run) Status() RunStatus {
 }
 
 // StartCapture resolves devices, checks policy, creates a session and starts
-// capturing. The run is detached from ctx so it survives the request (MCP);
-// it finalises itself when the duration elapses or the plugins end.
+// capturing. Cancelling ctx until it returns undoes the start and no step
+// runs; afterwards the run is detached from ctx so it survives the request
+// (MCP), and it finalises itself when the duration elapses or the plugins end.
 func (a *App) StartCapture(ctx context.Context, spec RunSpec) (*Run, error) {
 	targets, err := a.resolveTargets(ctx, spec)
 	if err != nil {
@@ -136,7 +137,11 @@ func (a *App) StartCapture(ctx context.Context, spec RunSpec) (*Run, error) {
 			a.Log.Warn("could not store experiment copy", "err", err)
 		}
 	}
-	cr, err := capture.Start(a.baseCtx, sess, targets, capture.Options{Duration: spec.Duration, Logger: a.Log, Steps: steps})
+	stopNotice := context.AfterFunc(ctx, func() {
+		a.Log.Warn("cancelled: undoing the start, which waits for devices that are still opening", "session", sess.ID())
+	})
+	cr, err := capture.Start(ctx, a.baseCtx, sess, targets, capture.Options{Duration: spec.Duration, Logger: a.Log, Steps: steps})
+	stopNotice()
 	if err != nil {
 		sess.Update(func(m *session.Meta) { m.Status, m.Error = session.StatusFailed, err.Error() })
 		_ = sess.Close()
@@ -322,6 +327,11 @@ func (a *App) resolveTargets(ctx context.Context, spec RunSpec) ([]capture.Targe
 			// A command/response device: opened for the run and driven by steps.
 			control = true
 		}
+		if !control {
+			if err := d.RequireLive("a capture"); err != nil {
+				return nil, fmt.Errorf("device %q: %w", ds.Alias, err)
+			}
+		}
 		for _, req := range ds.Requires {
 			if !d.Has(req) {
 				return nil, fmt.Errorf("device %q (%s, %q) lacks required capability %s (has: %v)", ds.Alias, d.ID, d.Name, req, d.Capabilities)
@@ -336,7 +346,7 @@ func (a *App) resolveTargets(ctx context.Context, spec RunSpec) ([]capture.Targe
 			return nil, fmt.Errorf("device %q: %w", ds.Alias, err)
 		}
 		targets = append(targets, capture.Target{Alias: ds.Alias, PluginID: ds.Plugin, DeviceID: d.LocalID, DeviceName: d.Name,
-			Capabilities: d.Capabilities, Backend: b, Config: cfg, ClockOffsetNs: ds.ClockOffsetNs, Control: control})
+			Capabilities: d.Capabilities, Backend: b, Config: cfg, ClockOffsetNs: ds.ClockOffsetNs, Control: control, ExpectIdentity: d.Expect})
 	}
 	return targets, nil
 }

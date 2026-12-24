@@ -44,6 +44,8 @@ type Target struct {
 	// instrument): it is opened and closed with the run and may be the target
 	// of steps, but is never started or streamed.
 	Control bool
+	// ExpectIdentity is passed with every step (InvokeRequest.expect_identity).
+	ExpectIdentity string
 }
 
 // Step is a scheduled method call executed during the run. Danger approval
@@ -72,6 +74,9 @@ const maxStepResultBytes = 64 << 10
 
 // stepTimeout bounds one step call (flash programming can take minutes).
 const stepTimeout = 10 * time.Minute
+
+// startTimeout bounds opening and starting all devices.
+const startTimeout = 5 * time.Minute
 
 // Run is a running multi-device capture bound to one session.
 type Run struct {
@@ -128,15 +133,19 @@ type streamState struct {
 }
 
 // Start opens devices, starts captures simultaneously and begins ingesting.
-// parent bounds the whole run (not individual RPCs); cancelling it aborts.
-func Start(parent context.Context, sess *session.Session, targets []Target, opts Options) (*Run, error) {
+// startup covers only that: cancelled before every device started, it undoes
+// the start, and no step runs. life bounds the run afterwards.
+func Start(startup, life context.Context, sess *session.Session, targets []Target, opts Options) (*Run, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
 	if opts.MaxEdgeEvents == 0 {
 		opts.MaxEdgeEvents = 1_000_000
 	}
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(life)
+	sctx, scancel := context.WithTimeout(startup, startTimeout)
+	defer scancel()
+	defer context.AfterFunc(life, scancel)()
 	r := &Run{Session: sess, log: opts.Logger, epoch: time.Now(), opts: opts, cancel: cancel,
 		done: make(chan struct{}), stopped: make(chan struct{}), stepsDone: make(chan struct{}), skipSteps: make(chan struct{})}
 	for _, t := range targets {
@@ -155,7 +164,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 	})
 
 	// 1. open devices
-	g, gctx := errgroup.WithContext(ctx)
+	g, gctx := errgroup.WithContext(sctx)
 	for _, t := range r.targets {
 		g.Go(func() error {
 			if err := t.Backend.OpenDevice(gctx, t.DeviceID, t.Config); err != nil {
@@ -175,7 +184,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
+	if err := waitStart(sctx, g); err != nil {
 		err = errors.Join(err, r.abort(err))
 		for i, t := range r.controls {
 			if opened[i].Load() {
@@ -189,7 +198,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 	// released by one barrier and stamp the request with the session time at
 	// send, so each plugin can anchor its monotonic clock to the timeline.
 	barrier := make(chan struct{})
-	g, gctx = errgroup.WithContext(ctx)
+	g, gctx = errgroup.WithContext(sctx)
 	for _, t := range r.targets {
 		g.Go(func() error {
 			dir := filepath.Join(sess.Dir, "artifacts", t.Alias)
@@ -228,7 +237,7 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 		})
 	}
 	close(barrier)
-	if err := g.Wait(); err != nil {
+	if err := waitStart(sctx, g); err != nil {
 		err = errors.Join(err, r.abort(err))
 		r.closeControls(context.Background())
 		return nil, err
@@ -272,6 +281,18 @@ func Start(parent context.Context, sess *session.Session, targets []Target, opts
 	}()
 	go r.runSteps(ctx, opts.Steps)
 	return r, nil
+}
+
+// waitStart waits for one phase of the start. A cancellation that came after
+// the last answer counts too.
+func waitStart(ctx context.Context, g *errgroup.Group) error {
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("cancelled while the run was starting: %w", err)
+	}
+	return nil
 }
 
 // SkipSteps stops the steps that have not started yet (an aborted run must
@@ -342,7 +363,7 @@ func (r *Run) runStep(ctx context.Context, s Step) {
 		callErr = fmt.Errorf("device %q is not part of this run", s.Alias)
 	} else {
 		ev.DeviceID = t.DeviceID
-		pb := &pluginv1.InvokeRequest{DeviceId: t.DeviceID, Capability: s.Capability, Method: s.Method}
+		pb := &pluginv1.InvokeRequest{DeviceId: t.DeviceID, Capability: s.Capability, Method: s.Method, ExpectIdentity: t.ExpectIdentity}
 		if len(s.Args) > 0 {
 			pb.Args, callErr = structFromMap(s.Args)
 		}

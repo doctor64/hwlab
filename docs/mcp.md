@@ -51,6 +51,18 @@ errors. Codes: `INVALID_ARGUMENT`, `BAD_ADDRESS`, `NOT_FOUND`,
 `VERIFY_FAILED`, `PRECONDITION_FAILED`, `INTERNAL`. Classification lives in
 `app.Classify`, shared by CLI and MCP.
 
+## Selecting a device
+
+`device` takes the full id, the local id, the serial or the name. When it
+matches several devices the call fails with `AMBIGUOUS_DEVICE` and lists their
+ids; hwlab never picks one. `last_seen` in `device_list` is history: the chip
+that an earlier operation found behind this device, when, and the port at that
+time. The board may have been replaced since. Its identity (MAC, IEEE address)
+is accepted as `device` too, but then the plugin first reads the connected chip
+and refuses any other one (`PRECONDITION_FAILED`). Captures and
+`usb-power-cycle` cannot check that and need the id
+([ADR 0049](adr/0049-device-identity.md)).
+
 ## Safety
 
 * Dangerous operations need `confirm: true` (`CONFIRMATION_REQUIRED`
@@ -87,7 +99,9 @@ server shutdown) it skips the steps that have not started. Only an expired
 `wait` detaches the run:
 cancelling the `experiment_run` request while it waits aborts the run (steps
 that have not started are skipped, a step in progress completes) and
-finalizes the partial session. When the client sends a
+finalizes the partial session. A `capture_start` or `experiment_run` cancelled
+while its devices are still starting is undone: no step runs and the devices are
+closed. When the client sends a
 progress token, a progress notification (elapsed and requested seconds,
 samples, events) goes out every 5 s while waiting. Without `session`,
 `capture_status` lists every run of this server process without results.
