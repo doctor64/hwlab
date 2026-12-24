@@ -420,7 +420,8 @@ hwlab target identify --attach --post DebugProbe.enable_dma --post DebugProbe.re
 Native erase/program/config write need `--yes`, a confirmation token and the
 `allow_flash_erase` / `allow_flash_program` / `allow_chip_erase` /
 `allow_config_write` tiers; the default `preserve-device-config` mode never
-touches the lock page. `program` erases whole pages: what the image does not
+touches the lock page. An image that sets the debug lock needs
+`confirm_lock=lock-debug-interface`, with cc-tool too. `program` erases whole pages: what the image does not
 cover there (gaps in a HEX file, the rest of the last page) is read before the
 erase and written back, except with `chip_erase`. They are simulator-tested only. A full native flash read
 takes ~3 min (64 B per round trip; cc-tool ~26 s in fast mode); CRC verify of a
@@ -1404,7 +1405,8 @@ Safety:
   sectors whose content changes, highest first (the boot header in sector 0
   last), keeps every other byte — e.g. the ZiGate firmware's flash TCLK
   sector at 0x48000 above a 270 KiB image — and reads each sector back.
-  `dry_run=true` shows the plan. NXP's programmer always erases the whole
+  `dry_run=true` shows the plan. An `erase` of every sector needs
+  `erase-flash-chip`. NXP's programmer always erases the whole
   flash and SECTOR_ERASE is unverified on silicon: if the first sector erase
   is refused, nothing was erased and the error says so; then use
   `erase=chip` (`--token-config erase-flash-chip`), which erases the whole
