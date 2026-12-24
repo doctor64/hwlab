@@ -183,6 +183,8 @@ func TestManualEntryWaitsForTheUser(t *testing.T) {
 func TestBackupAndSectorProgramKeepData(t *testing.T) {
 	s, e := wiredSim()
 	p := newPlugin(t, e)
+	img := jnbl.SimImage(0x12000 - 4)
+	copy(s.Flash, img[4:])
 	orig := append([]byte(nil), s.Flash...)
 	r := must(t, p, "dut", "FlashProgramming.backup", map[string]any{"dir": t.TempDir()})
 	bk := r["path"].(string)
@@ -195,12 +197,10 @@ func TestBackupAndSectorProgramKeepData(t *testing.T) {
 	if st, _ := os.Stat(bk); st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v", st.Mode())
 	}
-	img := jnbl.SimImage(0x12000 - 4)
+	// Only the later sectors change.
 	for i := 0x9000; i < len(img); i++ {
 		img[i] ^= 0x55
 	}
-	// The first sector as the chip's (only the later ones change).
-	copy(img[4+0x20:4+0x38], orig[0x20:0x38])
 	fw := writeFile(t, img)
 	_, err := call(t, p, "dut", "FlashProgramming.program", map[string]any{"path": fw, "backup": bk})
 	wantCode(t, err, codes.PermissionDenied, "program-flash")
@@ -350,6 +350,8 @@ func TestEraseSectorsAndChip(t *testing.T) {
 	bk := must(t, p, "dut", "FlashProgramming.backup", map[string]any{"dir": t.TempDir()})["path"].(string)
 	_, err := call(t, p, "dut", "FlashProgramming.erase", map[string]any{"address": "0x48001", "length": float64(1), "confirm": tokEraseSectors, "backup": bk})
 	wantCode(t, err, codes.InvalidArgument, "aligned")
+	_, err = call(t, p, "dut", "FlashProgramming.erase", map[string]any{"address": "0x48000", "length": 8192.5, "confirm": tokEraseSectors, "backup": bk})
+	wantCode(t, err, codes.InvalidArgument, "8192.5")
 	r := must(t, p, "dut", "FlashProgramming.erase", map[string]any{"address": "0x48000", "length": float64(1), "confirm": tokEraseSectors, "backup": bk})
 	if r["blank_verified"] != true || !jnbl.Blank(s.Flash[0x48000:0x50000]) || jnbl.Blank(s.Flash[:16]) {
 		t.Fatalf("%v", r)

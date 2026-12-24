@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/faronov/hwlab/internal/progarg"
 	"github.com/faronov/hwlab/plugins/tibsl/bsl"
 )
 
@@ -352,7 +353,7 @@ func (d *device) flashProgram(a map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, argErr(err)
 	}
-	addr, ok, err := u32Arg(a, "address")
+	addr, ok, err := progarg.LoadAddress32(a)
 	if err != nil {
 		return nil, argErr(err)
 	}
@@ -423,11 +424,11 @@ func (d *device) flashProgram(a map[string]any) (map[string]any, error) {
 }
 
 func (d *device) flashRestore(a map[string]any) (map[string]any, error) {
-	if _, ok := a["backup"]; !ok {
-		if p, ok := a["path"].(string); ok {
-			a["backup"] = p
-		}
+	bpath, err := progarg.BackupPath(a)
+	if err != nil {
+		return nil, argErr(err)
 	}
+	a["backup"] = bpath
 	dry, err := optBool(a, "dry_run")
 	if err != nil {
 		return nil, argErr(err)
@@ -503,6 +504,11 @@ func (d *device) flashErase(a map[string]any) (map[string]any, error) {
 	if mode != "region" && mode != "bank" {
 		return nil, argErr(fmt.Errorf("mode %q: want region or bank", mode))
 	}
+	if mode == "bank" {
+		if err := progarg.Unused(a, "mode=bank", progarg.WholeFlash...); err != nil {
+			return nil, argErr(err)
+		}
+	}
 	if err := d.flashRange(c.FlashBase, c.FlashBytes); err != nil {
 		return nil, err
 	}
@@ -518,14 +524,14 @@ func (d *device) flashErase(a map[string]any) (map[string]any, error) {
 		} else if !ok {
 			return nil, argErr(errors.New("mode=region needs address and length"))
 		}
-		nf, ok, err := optNumber(a, "length")
-		if err != nil || !ok || nf < 1 || nf > float64(c.FlashBytes) {
-			return nil, argErr(fmt.Errorf("length: want 1..%d", c.FlashBytes))
+		l, err := progarg.NeedLength(a, c.FlashBytes)
+		if err != nil {
+			return nil, argErr(err)
 		}
 		if (addr-c.FlashBase)%sec != 0 {
 			return nil, argErr(fmt.Errorf("address 0x%08X is not aligned to the %d-byte sector", addr, sec))
 		}
-		n = (int(nf) + int(sec) - 1) / int(sec) * int(sec)
+		n = (l + int(sec) - 1) / int(sec) * int(sec)
 		if err := d.flashRange(addr, n); err != nil {
 			return nil, err
 		}

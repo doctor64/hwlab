@@ -8,12 +8,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/faronov/hwlab/internal/apperr"
+	"github.com/faronov/hwlab/internal/progarg"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 )
 
@@ -24,29 +24,13 @@ const maxExactInt = 1 << 53
 // in the artifacts directory instead.
 const maxStringArg = 2 << 20
 
-// addressKeys name arguments that carry target addresses or sizes. They may
-// be given as a hex/decimal string (full 64-bit range) or as an integer below
-// 2^53.
-var addressKeys = map[string]bool{
-	"address": true, "addr": true, "base": true, "start": true, "end": true,
-	"offset": true, "length": true, "size": true, "count": true,
-}
-
 // fileKeys name arguments that are host file or directory paths.
 var fileKeys = map[string]bool{"path": true, "backup": true, "backup_path": true, "dir": true, "file": true}
 
 // ParseUint64 parses "0x.." hex or plain decimal; nothing else (no octal, no
-// underscores, no sign) so an address means one thing everywhere.
-func ParseUint64(s string) (uint64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("empty number")
-	}
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		return strconv.ParseUint(s[2:], 16, 64)
-	}
-	return strconv.ParseUint(s, 10, 64)
-}
+// leading zero, no underscores, no sign) so an address means one thing
+// everywhere. Plugins parse with the same function.
+func ParseUint64(s string) (uint64, error) { return progarg.ParseUint(s) }
 
 // ValidateArgs rejects malformed numbers and addresses before anything is
 // sent to a plugin: NaN/Inf, integers that a JSON number cannot hold exactly,
@@ -149,7 +133,7 @@ func walkArgs(path string, v any, numeric map[string]bool) error {
 			p := path + "." + k
 			// Only top-level arguments can be re-typed by the schema; a
 			// nested "offset" is still an address.
-			if addressKeys[k] && (path != "args" || !numeric[k]) {
+			if progarg.AddressKeys[k] && (path != "args" || !numeric[k]) {
 				if err := checkAddress(p, x[k]); err != nil {
 					return err
 				}
@@ -175,6 +159,27 @@ func walkArgs(path string, v any, numeric map[string]bool) error {
 	return nil
 }
 
+// canonicalAddresses rewrites every address and size given as text to the one
+// spelling (lower-case 0x-hex) that no reader can take for another number.
+func canonicalAddresses(v any, numeric map[string]bool, top bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			if s, ok := e.(string); ok && progarg.AddressKeys[k] && (!top || !numeric[k]) {
+				if n, err := ParseUint64(s); err == nil {
+					x[k] = progarg.Canonical(n)
+				}
+				continue
+			}
+			canonicalAddresses(e, numeric, false)
+		}
+	case []any:
+		for _, e := range x {
+			canonicalAddresses(e, numeric, false)
+		}
+	}
+}
+
 func checkNumber(path string, f float64) error {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return apperr.Newf(apperr.InvalidArgument, "%s: not a finite number", path)
@@ -188,10 +193,10 @@ func checkNumber(path string, f float64) error {
 func checkAddress(path string, v any) error {
 	switch x := v.(type) {
 	case nil:
-		return nil
+		return apperr.Newf(apperr.InvalidArgument, "%s: given without a value", path)
 	case string:
 		if _, err := ParseUint64(x); err != nil {
-			return apperr.Newf(apperr.InvalidArgument, "%s: %q is not a 0x-hex or decimal unsigned number below 2^64", path, x)
+			return apperr.Newf(apperr.InvalidArgument, "%s: want a 0x-hex or decimal unsigned number below 2^64: %v", path, err)
 		}
 	case float64:
 		if err := checkNumber(path, x); err != nil {
@@ -387,7 +392,8 @@ type CLIText struct {
 // ResolveCLIText replaces every CLIText in args by its text when the
 // top-level property of the JSON schema has type "string" (only string), and
 // by its scalar reading otherwise (no schema, no such property, an untyped
-// property or a non-string type).
+// property or a non-string type). An address or size is read from the text
+// by ParseUint64, never by YAML, which takes "0100" for octal.
 func ResolveCLIText(schema string, args map[string]any) {
 	var props struct {
 		Properties map[string]struct {
@@ -397,6 +403,7 @@ func ResolveCLIText(schema string, args map[string]any) {
 	if strings.TrimSpace(schema) != "" {
 		_ = json.Unmarshal([]byte(schema), &props)
 	}
+	numeric := schemaNumberKeys(schema)
 	for k, v := range args {
 		t, ok := v.(CLIText)
 		if !ok {
@@ -405,13 +412,25 @@ func ResolveCLIText(schema string, args map[string]any) {
 		args[k] = t.Value
 		if p, ok := props.Properties[k]; ok && p.Type == "string" {
 			args[k] = t.Text
+			continue
+		}
+		if progarg.AddressKeys[k] && !numeric[k] {
+			args[k] = t.Text
+			if n, err := ParseUint64(t.Text); err == nil && n < maxExactInt {
+				args[k] = float64(n)
+			}
 		}
 	}
 }
 
 // prepareArgs confines file arguments (when asked), validates numbers and
-// addresses and checks the method's declared schema.
-func (a *App) prepareArgs(spec interface{ GetArgsSchemaJson() string }, args *map[string]any, confine bool) error {
+// addresses, checks the method's declared schema, and leaves the addresses in
+// canonical form for the plugin.
+func (a *App) prepareArgs(spec interface {
+	GetArgsSchemaJson() string
+	GetCapability() string
+	GetName() string
+}, args *map[string]any, confine bool) error {
 	ResolveCLIText(spec.GetArgsSchemaJson(), *args)
 	if confine {
 		c, err := a.confineFiles(*args)
@@ -423,7 +442,14 @@ func (a *App) prepareArgs(spec interface{ GetArgsSchemaJson() string }, args *ma
 	if err := ValidateArgsWithSchema(spec.GetArgsSchemaJson(), *args); err != nil {
 		return err
 	}
-	return validateSchema(spec.GetArgsSchemaJson(), *args)
+	if err := progarg.CheckDeclared(spec.GetCapability(), spec.GetName(), spec.GetArgsSchemaJson(), *args); err != nil {
+		return apperr.Newf(apperr.InvalidArgument, "%v", err)
+	}
+	if err := validateSchema(spec.GetArgsSchemaJson(), *args); err != nil {
+		return err
+	}
+	canonicalAddresses(*args, schemaNumberKeys(spec.GetArgsSchemaJson()), true)
+	return nil
 }
 
 // CheckExperimentPath restricts experiment files read over MCP to YAML files

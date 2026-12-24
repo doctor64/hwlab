@@ -8,14 +8,13 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/faronov/hwlab/internal/progarg"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/plugins/bflb/isp"
 )
@@ -49,13 +48,13 @@ func (p *Plugin) Info() *pluginv1.PluginInfo {
 			spec(F, safe, "read", "read flash; args: address, length (max 64 KiB inline; with path, up to the whole flash to a new file)",
 				`{"type":"object","required":["address","length"],"properties":{`+optProps+`,"address":{},"length":{"type":"number"},"path":{"type":"string"}}}`),
 			spec(F, safe, "verify", "compare flash with a file or hex data by a SHA-256 computed on the chip; args: address, path or data",
-				`{"type":"object","required":["address"],"properties":{`+optProps+`,"address":{},"path":{"type":"string"},"data":{"type":"string"}}}`),
+				`{"type":"object",`+progarg.LoadRequired+`,"properties":{`+optProps+`,`+progarg.LoadProps+`,"path":{"type":"string"},"data":{"type":"string"}}}`),
 			spec(F, safe, "backup", "read the whole flash twice, require identical SHA-256 that also equals the chip's own hash, store it 0600 with a manifest bound to the efuse MAC, JEDEC id and size; default dir $HWLAB_HOME/artifacts/bflb-flash. Never writes flash",
 				obj(optProps+`,"dir":{"type":"string"}`)),
 			spec(F, confirm, "erase", "erase the 4 KiB sectors covering address..address+length (address 4 KiB aligned). Requires backup=",
 				`{"type":"object","required":["address","length","backup"],"properties":{`+optProps+`,"address":{},"length":{"type":"number"},`+backup+`}}`),
 			spec(F, confirm, "program", "erase the covering sectors, write an image (path .bin or hex data) at a 4 KiB aligned address, run the helper's write check and compare the chip's SHA-256 of the range. For a BL702 firmware write the full image with its BFNP boot header at 0. Requires backup=",
-				`{"type":"object","required":["address","backup"],"properties":{`+optProps+`,"address":{},"path":{"type":"string"},"data":{"type":"string"},`+backup+`}}`),
+				`{"type":"object","required":["backup"],`+progarg.LoadRequired+`,"properties":{`+optProps+`,`+progarg.LoadProps+`,"path":{"type":"string"},"data":{"type":"string"},`+backup+`}}`),
 			spec(F, confirm, "restore", "rewrite every sector that differs from a backup of this board, then require the chip's SHA-256 of the whole flash to equal the backup. Restoring an old NV/security journal rolls back frame counters: do not do it on a board that was on a live network. path is an alias of backup",
 				obj(optProps+`,"path":{"type":"string"},`+backup)),
 			spec(F, confirm, "reset", "restart the chip through the helper (or the ROM). With BOOT released it boots the firmware in flash and leaves ISP mode; the USB ISP port disappears", obj(optProps)),
@@ -92,73 +91,31 @@ func optBool(a map[string]any, key string, def bool) (bool, error) {
 	return b, nil
 }
 
-// address reads a flash address given as a number or a "0x.." string.
+// address reads the flash address of a read or an erase.
 func address(a map[string]any) (uint32, error) {
-	v, ok := a["address"]
-	if !ok || v == nil {
-		return 0, errors.New("address is required")
+	n, given, err := progarg.OptUint(a, "address", maxFlashBytes-1)
+	if err == nil && !given {
+		err = errors.New("address is required")
 	}
-	var n uint64
-	switch x := v.(type) {
-	case float64:
-		if x < 0 || x != math.Trunc(x) || x >= maxFlashBytes {
-			return 0, fmt.Errorf("address %v: want an integer 0..0x%x", x, maxFlashBytes-1)
-		}
-		n = uint64(x)
-	case string:
-		var err error
-		if n, err = strconv.ParseUint(strings.TrimSpace(x), 0, 32); err != nil || n >= maxFlashBytes {
-			return 0, fmt.Errorf("address %q: want a number such as 0x10000", x)
-		}
-	default:
-		return 0, fmt.Errorf("address: want a number or a 0x.. string, got %v", v)
+	return uint32(n), err
+}
+
+// loadAddr is the flash address of an image.
+func loadAddr(a map[string]any) (uint32, error) {
+	n, given, err := progarg.LoadAddress(a, maxFlashBytes-1)
+	if err == nil && !given {
+		err = errors.New("address is required")
 	}
-	return uint32(n), nil
+	return uint32(n), err
 }
 
 func lengthArg(a map[string]any, max int) (int, error) {
-	n, ok, err := optNumber(a, "length")
-	if err != nil {
-		return 0, err
-	}
-	if !ok || n < 1 || n != math.Trunc(n) || n > float64(max) {
-		return 0, fmt.Errorf("length %v: want an integer 1..%d", n, max)
-	}
-	return int(n), nil
-}
-
-func hexData(a map[string]any, key string, max int) ([]byte, error) {
-	s, _ := a[key].(string)
-	s = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(s), " ", ""), "0x")
-	data, err := hex.DecodeString(s)
-	if err != nil || len(data) == 0 {
-		return nil, fmt.Errorf("%s: want a non-empty hex string", key)
-	}
-	if len(data) > max {
-		return nil, fmt.Errorf("%s is %d bytes; at most %d", key, len(data), max)
-	}
-	return data, nil
+	return progarg.NeedLength(a, max)
 }
 
 func image(a map[string]any, max int) ([]byte, error) {
-	path, _ := a["path"].(string)
-	_, hasData := a["data"]
-	switch {
-	case path != "" && hasData:
-		return nil, errors.New("give either path or data, not both")
-	case path != "":
-		st, err := os.Stat(path)
-		if err != nil {
-			return nil, err
-		}
-		if st.Size() == 0 || st.Size() > int64(max) {
-			return nil, fmt.Errorf("%s is %d bytes; want 1..%d (the flash size)", path, st.Size(), max)
-		}
-		return os.ReadFile(path)
-	case hasData:
-		return hexData(a, "data", min(max, maxHexData))
-	}
-	return nil, errors.New("path or data is required")
+	b, _, err := progarg.RawArgs(a, max, maxHexData)
+	return b, err
 }
 
 func shaHex(b []byte) string {
@@ -180,6 +137,9 @@ func (p *Plugin) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*plug
 	args := req.GetArgs().AsMap()
 	if args == nil {
 		args = map[string]any{}
+	}
+	if err := progarg.CheckCall(p.Info().GetMethods(), req.GetCapability(), req.GetMethod(), args); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	d, release, err := p.lease(req.GetDeviceId(), args)
 	if err != nil {
@@ -371,7 +331,7 @@ func (d *device) flashVerify(a map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	addr, err := address(a)
+	addr, err := loadAddr(a)
 	if err != nil {
 		return nil, argErr(err)
 	}
@@ -469,7 +429,7 @@ func (d *device) flashProgram(a map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	addr, err := address(a)
+	addr, err := loadAddr(a)
 	if err != nil {
 		return nil, argErr(err)
 	}
@@ -480,6 +440,14 @@ func (d *device) flashProgram(a map[string]any) (map[string]any, error) {
 	if err := d.checkRange(id, addr, len(img)); err != nil {
 		return nil, argErr(err)
 	}
+	raw, err := optBool(a, "raw", false)
+	if err != nil {
+		return nil, argErr(err)
+	}
+	unbootable := addr == 0 && isp.CheckBootHeader(img) != nil
+	if unbootable && !raw {
+		return nil, argErr(errors.New("the image at 0 does not start with a complete BFNP boot header: the ROM would not boot it (nothing was erased). Write the full image with its boot header, or pass raw=true to write these bytes anyway"))
+	}
 	bk, err := d.backupGate(a, id)
 	if err != nil {
 		return nil, err
@@ -489,8 +457,8 @@ func (d *device) flashProgram(a map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	res["backup"] = bk
-	if addr == 0 && (len(img) < 4 || string(img[:4]) != "BFNP") {
-		res["warning"] = "the image at 0 does not start with a BFNP boot header: the ROM will not boot it"
+	if unbootable {
+		res["warning"] = "the image at 0 does not start with a complete BFNP boot header: the ROM will not boot it"
 	}
 	res["next"] = "release BOOT, then FlashProgramming.reset (or replug) to boot the new firmware"
 	return res, nil
