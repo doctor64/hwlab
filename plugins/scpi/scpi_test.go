@@ -945,25 +945,20 @@ func TestInvokeDuringTriggerWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Let the capture reach the trigger wait.
-	time.Sleep(100 * time.Millisecond)
-	start := time.Now()
-	ictx, icancel := context.WithTimeout(context.Background(), time.Second)
+	// The capture waits for the trigger once it polls after arming.
+	armed := ":SINGle\n:TRIGger:STATus?"
+	if log := waitLog(t, f, armed); !strings.Contains(log, armed) {
+		t.Fatalf("the capture did not get to the trigger wait:\n%s", log)
+	}
+	// Far less than the trigger wait of 30 s, with room for a loaded host.
+	ictx, icancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer icancel()
 	if _, err := invokeCtx(t, ictx, p, id, pluginv1.CapSCPI, "command", map[string]any{"command": ":RUN"}); err != nil {
 		t.Fatalf("invoke during trigger wait: %v", err)
 	}
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Fatalf("invoke took %v during trigger wait", d)
-	}
-	ran := false
-	for _, ln := range f.Log() {
-		if ln == ":RUN" {
-			ran = true
-		}
-	}
-	if !ran {
-		t.Fatal("invoke did not reach the instrument during the trigger wait")
+	// A command has no reply: it is sent before the fake has handled it.
+	if log := waitLog(t, f, "\n:RUN"); !strings.Contains(log, "\n:RUN") {
+		t.Fatalf("invoke did not reach the instrument during the trigger wait:\n%s", log)
 	}
 	cancel()
 	_ = c.Wait()
@@ -1129,6 +1124,7 @@ func TestCaptureCancelDuringTriggerWait(t *testing.T) {
 		t.Errorf("%d events after cancel", n)
 	}
 	// The scope must not go on waiting for a trigger nobody asks for any more.
+	waitLog(t, f, ":STOP")
 	if log := f.Log(); !strings.EqualFold(log[len(log)-1], ":STOP") {
 		t.Errorf("last command %q, want :STOP", log[len(log)-1])
 	}
@@ -1238,4 +1234,98 @@ func TestFractionalPeriodAndEarlyTrace(t *testing.T) {
 	if a := evs[0].GetAnalog(); a.GetSamplePeriodNs() != 2 || math.Abs(a.GetSamplePeriodExactNs()-1.6) > 1e-9 {
 		t.Errorf("period %d ns, exact %g ns", a.GetSamplePeriodNs(), a.GetSamplePeriodExactNs())
 	}
+}
+
+// Closing while another call opens or closes the same device must not leave it
+// open, also when the caller does not wait for that.
+func TestCloseDuringAnotherOpenOrClose(t *testing.T) {
+	bg := context.Background()
+	short := func() context.Context {
+		ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	settled := func(o *exclusiveOpener, want int) bool {
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if open, _, _ := o.stats(); open == want {
+				time.Sleep(20 * time.Millisecond) // and it stays so
+				open, _, _ = o.stats()
+				return open == want
+			}
+		}
+		return false
+	}
+
+	t.Run("open device, another call holds the lock", func(t *testing.T) {
+		p, _, o, id := exclusivePlugin(t, "rigol")
+		if err := p.OpenDevice(bg, id, nil); err != nil {
+			t.Fatal(err)
+		}
+		life := p.lifecycle(id)
+		_ = life.Lock(bg)
+		if err := p.CloseDevice(short(), id); status.Code(err) != codes.DeadlineExceeded {
+			t.Errorf("close: %v", err)
+		}
+		life.Unlock()
+		if !settled(o, 0) || p.device(id) != nil {
+			t.Error("the device is still open")
+		}
+	})
+
+	// A slow open finishes after the close gave up waiting for it.
+	t.Run("during a slow open", func(t *testing.T) {
+		p, _, o, id := exclusivePlugin(t, "rigol")
+		entered, finish := make(chan struct{}), make(chan struct{})
+		p.open = func(e Entry, d time.Duration) (scpi.Transport, error) {
+			close(entered)
+			<-finish
+			return o.openTransport(e, d)
+		}
+		opened := make(chan error, 1)
+		go func() { opened <- p.OpenDevice(bg, id, nil) }()
+		<-entered
+		if err := p.CloseDevice(short(), id); status.Code(err) != codes.DeadlineExceeded {
+			t.Errorf("close: %v", err)
+		}
+		close(finish)
+		if err := <-opened; err != nil {
+			t.Fatal(err)
+		}
+		if !settled(o, 0) || p.device(id) != nil {
+			t.Error("the device is still open")
+		}
+	})
+
+	// An open that was called before the close and waits longer does not undo it,
+	// and an open that was called after it is left alone.
+	t.Run("order of the calls", func(t *testing.T) {
+		p, _, o, id := exclusivePlugin(t, "rigol")
+		life := p.lifecycle(id)
+		_ = life.Lock(bg)
+		before := make(chan error, 1)
+		go func() { before <- p.OpenDevice(bg, id, nil) }()
+		for {
+			p.mu.Lock()
+			n := p.calls
+			p.mu.Unlock()
+			if n == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		_ = p.CloseDevice(short(), id)
+		life.Unlock()
+		if err := <-before; status.Code(err) != codes.Aborted {
+			t.Errorf("open called before the close: %v", err)
+		}
+		if err := p.OpenDevice(bg, id, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !settled(o, 1) || p.device(id) == nil {
+			t.Error("an open called after the close was closed by it")
+		}
+		if err := p.CloseDevice(bg, id); err != nil || !settled(o, 0) {
+			t.Errorf("last close: %v", err)
+		}
+	})
 }
