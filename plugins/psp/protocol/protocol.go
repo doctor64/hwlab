@@ -28,6 +28,11 @@ type Profile struct {
 	MaxPowerW        int
 	MaxVoltageLimitV int
 
+	// MaxCurrentSettingMA is the maximum representable SI setpoint. On the
+	// PSP-2010 the rating is 10 A but the wire format/hardware ceiling is
+	// 9.99 A (SI 10.00 and SIM both returned I9.99 on hardware).
+	MaxCurrentSettingMA int
+
 	// Output resolutions from the specification table.
 	VoltageResolutionMV int
 	CurrentResolutionMA int
@@ -37,34 +42,46 @@ type Profile struct {
 
 	// SetVoltageStepMV is the accepted SV granularity: the model's output
 	// voltage resolution (10 mV for PSP-2010/405, 20 mV for PSP-603). SV's
-	// two-decimal wire format can encode it exactly.
+	// two-decimal wire format can encode it exactly. The PSP-603 20 mV step
+	// is based on the specification and remains hardware-unverified.
 	SetVoltageStepMV int
-	// SetCurrentStepMA is the documented SI wire granularity (x.xx = 10 mA).
-	// The specification's current resolution is finer (2 or 5 mA) and the
-	// panel has a 1 mA fine step, so a hardware probe may later justify a
-	// finer command step for units that accept it; until then off-grid
-	// values are rejected rather than silently rounded.
+	// SetCurrentStepMA is the accepted/documented SI wire granularity
+	// (x.xx = 10 mA). The specification/panel resolution is finer (2 or 5 mA)
+	// and raw hardware rounds finer requests (e.g. SI 0.005 -> I0.01/P0), so
+	// the driver rejects values off the 10 mA grid rather than rounding.
 	SetCurrentStepMA int
 }
 
 var profiles = map[string]Profile{
 	"psp-2010": {
-		ID:           "PSP-2010",
-		MaxVoltageMV: 20000, MaxCurrentMA: 10000, MaxPowerW: 200, MaxVoltageLimitV: 20,
+		ID:                  "PSP-2010",
+		MaxVoltageMV:        20000,
+		MaxCurrentMA:        10000,
+		MaxCurrentSettingMA: 9990,
+		MaxPowerW:           200,
+		MaxVoltageLimitV:    20,
 		VoltageResolutionMV: 10, CurrentResolutionMA: 5,
 		ReadbackVoltageResolutionMV: 10, ReadbackCurrentResolutionMA: 5,
 		SetVoltageStepMV: 10, SetCurrentStepMA: 10,
 	},
 	"psp-405": {
-		ID:           "PSP-405",
-		MaxVoltageMV: 40000, MaxCurrentMA: 5000, MaxPowerW: 200, MaxVoltageLimitV: 40,
+		ID:                  "PSP-405",
+		MaxVoltageMV:        40000,
+		MaxCurrentMA:        5000,
+		MaxCurrentSettingMA: 5000,
+		MaxPowerW:           200,
+		MaxVoltageLimitV:    40,
 		VoltageResolutionMV: 10, CurrentResolutionMA: 2,
 		ReadbackVoltageResolutionMV: 10, ReadbackCurrentResolutionMA: 2,
 		SetVoltageStepMV: 10, SetCurrentStepMA: 10,
 	},
 	"psp-603": {
-		ID:           "PSP-603",
-		MaxVoltageMV: 60000, MaxCurrentMA: 3500, MaxPowerW: 200, MaxVoltageLimitV: 60,
+		ID:                  "PSP-603",
+		MaxVoltageMV:        60000,
+		MaxCurrentMA:        3500,
+		MaxCurrentSettingMA: 3500,
+		MaxPowerW:           200,
+		MaxVoltageLimitV:    60,
 		VoltageResolutionMV: 20, CurrentResolutionMA: 2,
 		ReadbackVoltageResolutionMV: 20, ReadbackCurrentResolutionMA: 2,
 		SetVoltageStepMV: 20, SetCurrentStepMA: 10,
@@ -100,14 +117,18 @@ func (p Profile) ValidateVoltageLimit(v int) error {
 	return nil
 }
 
-// ValidateCurrentMA checks an SI limit against the model rating and the
-// documented command granularity.
+// ValidateCurrentMA checks an SI limit against the model's representable
+// setting ceiling and documented 10 mA command granularity.
 func (p Profile) ValidateCurrentMA(ma int) error {
-	if ma < 0 || ma > p.MaxCurrentMA {
-		return fmt.Errorf("current %d mA: must be in [0,%d] mA", ma, p.MaxCurrentMA)
+	if ma < 0 || ma > p.MaxCurrentSettingMA {
+		if p.MaxCurrentSettingMA != p.MaxCurrentMA {
+			return fmt.Errorf("current %d mA: must be in [0,%d] mA (rating %d mA; maximum representable command setting %d mA)",
+				ma, p.MaxCurrentSettingMA, p.MaxCurrentMA, p.MaxCurrentSettingMA)
+		}
+		return fmt.Errorf("current %d mA: must be in [0,%d] mA", ma, p.MaxCurrentSettingMA)
 	}
 	if ma%p.SetCurrentStepMA != 0 {
-		return fmt.Errorf("current %d mA: must be a multiple of %d mA (documented SI format; %s resolution is %d mA)",
+		return fmt.Errorf("current %d mA: must be a multiple of %d mA (documented SI format; %s resolution is %d mA; finer raw requests are rounded by the device)",
 			ma, p.SetCurrentStepMA, p.ID, p.CurrentResolutionMA)
 	}
 	return nil

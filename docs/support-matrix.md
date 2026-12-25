@@ -643,7 +643,7 @@ Code, fixtures and passing tests are not hardware validation.
   | Capability | Status | Evidence |
   |---|---|---|
   | PowerSource.status (L query: readback, limits, flags, raw reply) | REAL_HW_VERIFIED | real PSP-2010: L/V/I/U/P/F replies in A format (CR CR LF) and after URPSP2 in non-A (CR LF); leading-zero V05.00 appears in both; relay bit f1 0=off 1=on in both L and F verified by KOE/KOD |
-  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | REAL_HW_VERIFIED | real PSP-2010: SV/SU/SI/SP accepted and echoed in L; SU and SI adjust P, SP adjusts I observed across coupling matrix; SI 1.105 rounded to I1.11; SI 10.00 came back I9.99; SI 0.005 -> I0.01/P0; SIM/SPM/SP 200 observed 199 W |
+  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | REAL_HW_VERIFIED | real PSP-2010: SV/SU/SI/SP accepted and echoed in L; SU and SI adjust P, SP adjusts I observed across coupling matrix; SI 1.105 rounded to I1.11; raw SI 10.00 and SIM returned I9.99 (profile ceiling 9990 mA enforces this); SI 0.005 -> I0.01/P0; SIM/SPM/SP 200 observed 199 W; PSP-603 20 mV SV step remains hardware-unverified |
   | PowerSource.set_output (KOE/KOD) | REAL_HW_VERIFIED | real PSP-2010: KOE visible on immediate status query; KOD flag off after 500 ms settle; residual current readback (~0.01 A) after first KOD makes KOE ignored until a second KOD clears it; set_output verifies state with retries and clears residual current; off_on_close verifies/clears output before closing and reports MAY STILL BE ON if unconfirmed; hardware close/reopen showed A0.000; KO toggled with 900 ms spacing |
 
 - verified:
@@ -655,7 +655,7 @@ Code, fixtures and passing tests are not hardware validation.
   - real PSP-2010 set_output verification: detects residual current ~0.01 A after KOD, issues second KOD to clear, verifies KOE/KOD state with retries; setter results include requested/effective maps
   - real PSP-2010 manual front-panel offset test: +% at 110% gave Q1100000 and V05.55; -% at 90% gave Q1000000 and V04.55 (each 0.05 V above simple 5.00 V x percentage); KOD cleared active offset bits while values persisted; offsets restored to B100/D50 and safe settings
 - unverified:
-  - PSP-405/603 on hardware (out of scope for this run)
+  - PSP-405/603 on hardware (out of scope for this run; PSP-603 20 mV SV step vs 10 mV wire format unverified)
   - 9600 baud operation (probe got no reply at 9600 8N1; 2400 works)
   - EEP recall/persistence semantics: two interactive power cycles retained settings changed after EEP instead of the saved values
   - external-meter verification of physical output voltage/current, output-off removal, and the 0.05 V offset scaling/readback bias seen at +110%/-90%

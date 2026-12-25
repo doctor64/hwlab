@@ -102,15 +102,15 @@ func TestCommandEncodersHexAgainstManual(t *testing.T) {
 
 func TestProfilesAndValidation(t *testing.T) {
 	want := []Profile{
-		{ID: "PSP-2010", MaxVoltageMV: 20000, MaxCurrentMA: 10000, MaxPowerW: 200, MaxVoltageLimitV: 20,
+		{ID: "PSP-2010", MaxVoltageMV: 20000, MaxCurrentMA: 10000, MaxCurrentSettingMA: 9990, MaxPowerW: 200, MaxVoltageLimitV: 20,
 			VoltageResolutionMV: 10, CurrentResolutionMA: 5,
 			ReadbackVoltageResolutionMV: 10, ReadbackCurrentResolutionMA: 5,
 			SetVoltageStepMV: 10, SetCurrentStepMA: 10},
-		{ID: "PSP-405", MaxVoltageMV: 40000, MaxCurrentMA: 5000, MaxPowerW: 200, MaxVoltageLimitV: 40,
+		{ID: "PSP-405", MaxVoltageMV: 40000, MaxCurrentMA: 5000, MaxCurrentSettingMA: 5000, MaxPowerW: 200, MaxVoltageLimitV: 40,
 			VoltageResolutionMV: 10, CurrentResolutionMA: 2,
 			ReadbackVoltageResolutionMV: 10, ReadbackCurrentResolutionMA: 2,
 			SetVoltageStepMV: 10, SetCurrentStepMA: 10},
-		{ID: "PSP-603", MaxVoltageMV: 60000, MaxCurrentMA: 3500, MaxPowerW: 200, MaxVoltageLimitV: 60,
+		{ID: "PSP-603", MaxVoltageMV: 60000, MaxCurrentMA: 3500, MaxCurrentSettingMA: 3500, MaxPowerW: 200, MaxVoltageLimitV: 60,
 			VoltageResolutionMV: 20, CurrentResolutionMA: 2,
 			ReadbackVoltageResolutionMV: 20, ReadbackCurrentResolutionMA: 2,
 			SetVoltageStepMV: 20, SetCurrentStepMA: 10},
@@ -153,20 +153,24 @@ func TestProfilesAndValidation(t *testing.T) {
 		}
 	}
 
-	for _, ma := range []int{0, 10, 1100, 10000} {
+	for _, ma := range []int{0, 10, 1100, 9990} {
 		if err := p2010.ValidateCurrentMA(ma); err != nil {
 			t.Errorf("psp-2010 current %d: %v", ma, err)
 		}
 	}
-	for _, ma := range []int{-10, 1005, 10010} {
+	for _, ma := range []int{-10, 1005, 10000, 10010} {
 		if err := p2010.ValidateCurrentMA(ma); err == nil {
 			t.Errorf("psp-2010 current %d accepted", ma)
 		}
 	}
 	// The spec current resolution is 5/2 mA but the documented SI wire format
-	// is 10 mA; values between are rejected pending the hardware probe.
+	// is 10 mA; hardware SI 0.005 rounded to I0.01. Values between the grid are
+	// rejected and PSP-2010's ceiling is 9990 mA (SI 10.00 returned I9.99).
 	if err := p2010.ValidateCurrentMA(5); err == nil {
 		t.Error("psp-2010 accepted 5 mA despite 10 mA documented wire step")
+	}
+	if err := p2010.ValidateCurrentMA(10000); err == nil {
+		t.Error("psp-2010 accepted 10000 mA above representable 9990 mA ceiling")
 	}
 	for _, ma := range []int{0, 3500} {
 		if err := p603.ValidateCurrentMA(ma); err != nil {

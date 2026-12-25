@@ -37,7 +37,7 @@ capture stream.
 | `status` | `SAFE` | — | `L` | One-shot snapshot of output V/A/W, limits, flags, `raw_flags` and full `raw` L reply. |
 | `set_voltage` | `CONFIRM` | `mv` int, model range, model step | `SV` | Setpoint; does not enable output. Followed by `L`. |
 | `set_voltage_limit` | `CONFIRM` | `v` int, 0..model max | `SU` | Whole volts; may adjust the power limit. Followed by `L`. |
-| `set_current_limit` | `CONFIRM` | `ma` int, model range, 10 mA step | `SI` | Device auto-adjusts the power limit; returned `status` is authoritative. |
+| `set_current_limit` | `CONFIRM` | `ma` int, model range/ceiling, 10 mA step | `SI` | Device auto-adjusts the power limit; returned `status` is authoritative. PSP-2010 maximum representable setting is 9990 mA despite the 10 A rating (`SI 10.00`/`SIM` returned `I9.99`). |
 | `set_power_limit` | `CONFIRM` | `w` int, 0..200 | `SP` | Device auto-adjusts the current limit; returned `status` is authoritative. |
 | `set_output` | `CONFIRM` | `on` bool | `KOE` / `KOD` | Output on/off; `KOD` is idempotent. |
 
@@ -55,17 +55,20 @@ they are not exposed as plugin methods yet.
 Integer milli-units follow the `ppk2` `PowerSource.set_voltage` contract and
 avoid float/JSON ambiguity. Model profiles enforce both ratings and resolution.
 
-| Model | Max V | Max A | Max W | Output/readback V res | Output/readback A res | Accepted `SV` step | Accepted `SI` step |
-|---|---|---|---|---|---|---|---|
-| PSP-2010 | 20 V | 10 A | 200 W | 10 mV | 5 mA | 10 mV | 10 mA |
-| PSP-405 | 40 V | 5 A | 200 W | 10 mV | 2 mA | 10 mV | 10 mA |
-| PSP-603 | 60 V | 3.5 A | 200 W | 20 mV | 2 mA | 20 mV | 10 mA |
+| Model | Max V | Max A | Max SI setting | Max W | Output/readback V res | Output/readback A res | Accepted `SV` step | Accepted `SI` step |
+|---|---|---|---|---|---|---|---|---|
+| PSP-2010 | 20 V | 10 A | 9990 mA (9.99 A) | 200 W | 10 mV | 5 mA | 10 mV | 10 mA |
+| PSP-405 | 40 V | 5 A | 5000 mA (unverified) | 200 W | 10 mV | 2 mA | 10 mV | 10 mA |
+| PSP-603 | 60 V | 3.5 A | 3500 mA (unverified) | 200 W | 20 mV | 2 mA | 20 mV (spec-based, unverified) | 10 mA |
 
-The spec current resolution is finer than the documented `SI x.xx` format
-(and panel fine step is 1 mA). Until a hardware probe shows whether finer
-values are accepted, the plugin rejects values off the documented 10 mA grid
-rather than rounding them. PSP-603 voltage resolution is 20 mV, so its
-profile rejects 10 mV-off-grid values even though `SV` has two decimals.
+The specification/panel current resolution is finer than the documented
+`SI x.xx` format (2/5 mA vs 10 mA). Hardware confirmed that raw finer requests
+are rounded by the device (`SI 0.005` -> `I0.01`, `SI 1.105` -> `I1.11`), so
+the plugin rejects values off the documented 10 mA grid rather than silently
+rounding them and enforces the 9990 mA representable ceiling for the PSP-2010.
+The PSP-603 20 mV voltage step comes from the specification and its
+compatibility with the 10 mV two-decimal `SV` wire format is not verified on a
+603; its profile rejects 10 mV-off-grid values.
 
 ### Discovery and connection
 

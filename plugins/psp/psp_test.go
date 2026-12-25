@@ -1074,7 +1074,7 @@ func TestArgumentBoundariesAllModels(t *testing.T) {
 		maxMA     int
 		maxVLimit int
 	}{
-		{"psp-2010", 20000, 10, 10000, 20},
+		{"psp-2010", 20000, 10, 9990, 20},
 		{"psp-405", 40000, 10, 5000, 40},
 		{"psp-603", 60000, 20, 3500, 60},
 	}
@@ -1188,9 +1188,9 @@ func TestSetterResultsExposeRequestedAndEffective(t *testing.T) {
 }
 
 func TestSetterEffectiveReflectsClampedStatus(t *testing.T) {
-	// The device reports I9.99 after SI 10.00; the result must expose both
-	// the requested 10000 mA and the effective 9.99 A rather than only 10000.
-	const clamped = "V05.00A0.000W000.0U05I9.99P199F000010\r\n"
+	// The device reports P199 when asked for SP 200 W; the result must expose
+	// both the requested 200 and the effective 199 rather than only 200.
+	const clamped = "V05.00A0.000W000.0U20I9.95P199F000010\r\n"
 	sp := &scriptedPort{reply: func(cmd string) string {
 		if cmd == "L" {
 			return clamped
@@ -1201,15 +1201,15 @@ func TestSetterEffectiveReflectsClampedStatus(t *testing.T) {
 	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
 		t.Fatal(err)
 	}
-	res := mustInvoke(t, p, "psu", "set_current_limit", map[string]any{"ma": 10000.0})
-	if res["ma"] != 10000.0 || res["requested"].(map[string]any)["ma"] != 10000.0 {
+	res := mustInvoke(t, p, "psu", "set_power_limit", map[string]any{"w": 200.0})
+	if res["w"] != 200.0 || res["requested"].(map[string]any)["w"] != 200.0 {
 		t.Errorf("requested fields = %#v", res)
 	}
-	if got := res["effective"].(map[string]any)["current_limit_a"]; got != 9.99 {
-		t.Errorf("effective current_limit_a = %v, want 9.99", got)
+	if got := res["effective"].(map[string]any)["power_limit_w"]; got != 199.0 {
+		t.Errorf("effective power_limit_w = %v, want 199", got)
 	}
-	if got := res["status"].(map[string]any)["current_limit_a"]; got != 9.99 {
-		t.Errorf("status current_limit_a = %v, want 9.99", got)
+	if got := res["status"].(map[string]any)["power_limit_w"]; got != 199.0 {
+		t.Errorf("status power_limit_w = %v, want 199", got)
 	}
 	_ = p.CloseDevice(context.Background(), "psu")
 }

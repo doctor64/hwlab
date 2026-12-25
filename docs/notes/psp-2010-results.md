@@ -66,9 +66,10 @@ switched KOE/KOD and verified `off_on_close`.
   - `SI 1.10` → `L` `I1.10 P006` (power adjusted to ~U×I rounded to whole W).
   - `SI 1.105` → `L` `I1.11` (a third decimal was accepted and rounded to
     10 mA; no finer resolution was exposed).
-  - `SI 10.00` → `L` `I9.99 P050` (requested 10.00 A came back as 9.99 A; the
-    returned status is authoritative). `SIM`/`SUM`/`SPM` were tested in the
-    deferred-command run below (`SIM` → `I9.99/P199`).
+  - `SI 10.00` → `L` `I9.99 P050` (requested 10.00 A came back as 9.99 A;
+    the plugin profile's maximum representable SI setting is therefore
+    9990 mA and requests above it are rejected). `SIM`/`SUM`/`SPM` were
+    tested in the deferred-command run below (`SIM` → `I9.99/P199`).
 - **Limit coupling observed**:
   - after `SU 10` with `I9.99`: `P100`;
   - after `SI 5.00` with `U10`: `I5.00 P050`;
