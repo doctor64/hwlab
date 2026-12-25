@@ -32,6 +32,7 @@ Code, fixtures and passing tests are not hardware validation.
 | picoscope: simulated device | complete | synthetic | synthetic | native | no |
 | picoscope: PicoSDK (ps2000a/ps5000a/…) | missing | untested | none | vendor-sdk | would need cgo or a purego loader |
 | ppk2: native serial protocol | complete | real-hardware-partial | real | native | linux/windows: no; darwin: only for VID/PID discovery (IOKit via go.bug.st/serial/enumerator) |
+| psp: vendor ASCII serial protocol over plugins/uart ports | complete | synthetic | synthetic | native | no |
 | saleae: Logic 2 Automation gRPC | complete | real-hardware-partial | real | vendor-sdk | no |
 | scpi: generic SCPI over TCP/serial | complete | synthetic | synthetic | native | no (TCP never needed cgo; serial is pure Go since the uart split) |
 | scpi: Rigol profile | partial | synthetic | synthetic | native | no |
@@ -631,6 +632,34 @@ Code, fixtures and passing tests are not hardware validation.
   - no absolute accuracy claim
   - timestamps are sample count x 10 us from the host time of the start command: drift is measurable and a fixed offset is not enough
   - occasional 4.6 ms instead of 5.0 ms intervals (lost or re-timed samples), cause not analysed
+
+### psp — GW Instek PSP programmable DC power supply (PSP-2010 / PSP-405 / PSP-603 over RS-232; control-only PowerSource)
+
+**vendor ASCII serial protocol over plugins/uart ports**
+
+- implementation: complete; validation: synthetic; dependency: native (plugins/uart serial port layer (8N1, DTR); a GTL-232A-type RS-232 cable or compatible adapter with DTR wired to pin 4; no vendor library, SCPI stack or external tool)
+- capabilities:
+
+  | Capability | Status | Evidence |
+  |---|---|---|
+  | PowerSource.status (L query: readback, limits, flags, raw reply) | SIMULATED_ONLY | parsed and exercised against an in-process model and a pty; relay/status bit polarity in the manual is contradictory until a hardware probe |
+  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | SIMULATED_ONLY | range and resolution validation per model rating (PSP-2010/405/603), followed by an L readback |
+  | PowerSource.set_output (KOE/KOD) | SIMULATED_ONLY | output persists across a transient invoke; opt-in off_on_close switches it off at close |
+
+- verified:
+  - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay without hardware (plugins/psp)
+- unverified:
+  - any real PSP unit
+  - relay/status bit polarity (manual L and F sections disagree)
+  - exact parameter padding/width at boundaries (e.g. SI at 10.00 A)
+  - whether finer SI precision than 10 mA is accepted
+  - SI/SP/SU coupling order and whether V reports the setpoint while the output is off
+  - 9600 baud operation
+- known gaps:
+  - control-only MVP: no readback capture stream or timeline measurements (status is a one-shot snapshot)
+  - no offset, step-mode, increment or EEP methods yet
+  - 2400 baud: each status exchange takes about 0.2 s on the wire
+  - remote mode persists after close and is only cleared with the front-panel REM key
 
 ### saleae — Saleae Logic (via Logic 2 Automation)
 

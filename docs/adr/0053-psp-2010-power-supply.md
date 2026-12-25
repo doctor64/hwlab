@@ -1,0 +1,140 @@
+# ADR 0053: GW Instek PSP power supply plugin (control-only PowerSource)
+
+Status: accepted
+
+## Context
+
+The lab has a GW Instek PSP-2010 programmable switching DC power supply
+(0–20 V, 0–10 A, 200 W) with an RS-232 remote interface. The same command
+protocol is documented for the PSP-405 (40 V, 5 A, 200 W) and PSP-603
+(60 V, 3.5 A, 200 W). Experiments need to set voltage and limits and switch the
+DUT rail on/off at scheduled times while a PPK2/scope supplies the measurement
+stream on the same timeline.
+
+Vendor documentation (not vendored; links are the source of record):
+
+- PSP Series User Manual, ch. 5 "Remote Control" (pp. 26–52) and
+  specifications (pp. 60–61):
+  <https://www.gwinstek.com/en-global/download/downloadFile/7327>
+- Programming Manual, "RS-232 Communication for PSP Series" (5 pages:
+  connection check, HyperTerminal example, converter list):
+  <https://www.gwinstek.com/en-global/download/downloadFile/7315>
+
+The protocol is **not SCPI**: 25+ short, case-sensitive ASCII commands with
+CR terminators, fixed-width decimal parameters, and CR/LF (or CR/CR/LF)
+responses. It does not fit the generic `scpi` plugin.
+
+## Decision
+
+### Capability and methods
+
+`plugins/psp` advertises only `PowerSource` and works as a control device
+(ADR 0014). `StartCapture` returns `Unimplemented`; the MVP produces no
+capture stream.
+
+| Method | Danger | Args | Command | Notes |
+|---|---|---|---|---|
+| `status` | `SAFE` | — | `L` | One-shot snapshot of output V/A/W, limits, flags, `raw_flags` and full `raw` L reply. |
+| `set_voltage` | `CONFIRM` | `mv` int, model range, model step | `SV` | Setpoint; does not enable output. Followed by `L`. |
+| `set_voltage_limit` | `CONFIRM` | `v` int, 0..model max | `SU` | Whole volts; may adjust the power limit. Followed by `L`. |
+| `set_current_limit` | `CONFIRM` | `ma` int, model range, 10 mA step | `SI` | Device auto-adjusts the power limit; returned `status` is authoritative. |
+| `set_power_limit` | `CONFIRM` | `w` int, 0..200 | `SP` | Device auto-adjusts the current limit; returned `status` is authoritative. |
+| `set_output` | `CONFIRM` | `on` bool | `KOE` / `KOD` | Output on/off; `KOD` is idempotent. |
+
+All mutating methods are `DANGER_CONFIRM`; core policy requires `--yes` /
+MCP `confirm=true`. No open/capture config applies a setpoint, so there are no
+`DangerousConfigKeys`. No `EEP`, offsets, increment steps, step-mode or max
+commands are exposed yet (the protocol package encodes/parses them).
+
+Integer milli-units follow the `ppk2` `PowerSource.set_voltage` contract and
+avoid float/JSON ambiguity. Model profiles enforce both ratings and resolution.
+
+| Model | Max V | Max A | Max W | Output/readback V res | Output/readback A res | Accepted `SV` step | Accepted `SI` step |
+|---|---|---|---|---|---|---|---|
+| PSP-2010 | 20 V | 10 A | 200 W | 10 mV | 5 mA | 10 mV | 10 mA |
+| PSP-405 | 40 V | 5 A | 200 W | 10 mV | 2 mA | 10 mV | 10 mA |
+| PSP-603 | 60 V | 3.5 A | 200 W | 20 mV | 2 mA | 20 mV | 10 mA |
+
+The spec current resolution is finer than the documented `SI x.xx` format
+(and panel fine step is 1 mA). Until a hardware probe shows whether finer
+values are accepted, the plugin rejects values off the documented 10 mA grid
+rather than rounding them. PSP-603 voltage resolution is 20 mV, so its
+profile rejects 10 mV-off-grid values even though `SV` has two decimals.
+
+### Discovery and connection
+
+Serial ports are never probed unless configured, matching `scpi`/`modbus`:
+sending `L` to an unknown serial device can disturb it.
+
+- `HWLAB_PSP_HOSTS` lists supplies as comma-separated `name=port[@baud]`
+  (default 2400, 8N1, no flow control), e.g. `psu=/dev/ttyUSB0`.
+- `OpenDevice` accepts `path`/`port`, `baud`, `model` (`psp-2010` default,
+  `psp-405`, `psp-603`), `timeout_ms`, `dtr` (default true) and
+  `off_on_close` (default false).
+- `HWLAB_PSP_FAKE=1` adds a synthetic device (`fake-psp`) for demos/tests.
+- Port I/O uses `plugins/uart`'s pure-Go `OpenPort` (no cgo).
+
+The PSP uses a custom RS-232 pinout (GTL-232A cable): pin 4 carries +12 V and
+is driven from PC DTR, so the plugin asserts DTR before probing. The
+programming manual names only the Advantech ADAM-4562 and MOXA UPort U1110 as
+recommended USB-RS-232 converters; error messages name the cable/DTR/permission
+checks. The plugin probes by sending `L\r` and requires a strictly parseable
+`L` reply.
+
+### Protocol handling observations
+
+- Commands are sent CR-only (`\r`); the manual's prose mentioning CR+LF is
+  contradicted by every syntax line and the HyperTerminal example.
+- Responses end in `CR LF`, or `CR CR LF` when the unit is configured with the
+  "A" format (`URPSP1`/`URPSP2` within 15 s of power-on). The plugin accepts
+  both and never sends `URPSP*` (that would alter persistent settings).
+- In the A format a sub-10 V readback gains a leading zero (`V05.00` vs
+  `V5.00`). The parser is tolerant: leading zeros and variable integer widths
+  are accepted rather than fixed-column slicing.
+- `I` query documents two decimals but its example is `I1.500` (three); the
+  `L` example shows `I5.00`. Both 2- and 3-decimal current limits parse.
+- Manual errata: `SD-` syntax shows `SB-` / hex `53 42 2D 0D`; the codec uses
+  corrected `SD-` (`53 44 2D 0D`). The `D` table header says `Bbbb`.
+- Relay bit `f1` polarity contradicts between sections: `L` says 0=on, 1=off
+  (its example agrees), `F` says 0=off, 1=on (its example agrees).
+  `ParseStatus` follows `L`, `ParseFlags` follows `F`; both expose raw bits and
+  the `status` result includes `raw_flags` and `raw` for hardware bring-up.
+
+### Transport, remote mode and safety
+
+- One command/status exchange at a time per device; input flushed before each
+  write; no retry after timeout (a late reply would desynchronise). Default
+  timeout is 2 s because an `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
+- Any remote command puts the supply in remote mode and locks the front panel.
+  Remote mode persists after the port closes and is only released by the
+  front-panel `REM` key; the plugin cannot clear it and documents this.
+- Output is off by default and editable setpoints are allowed while off.
+  Experiments configure voltage/limits first, then `set_output`.
+- `CloseDevice` never changes output by default, so a transient
+  `hwlab invoke psp/psu PowerSource.set_output on=true` persists. Experiments
+  can set `off_on_close: true`; close sends `KOD` and waits ~50 ms for the
+  4-byte command at 2400 baud before closing the port.
+- Editing voltage limit, current limit or power limit auto-adjusts the coupled
+  power/current limit. Setters return the post-command `L` snapshot; callers
+  must not assume two coupled limits are independently settable. Exact order
+  and effective values are a hardware-probe item.
+
+## Validation status
+
+Protocol golden/errata tests, fake-device plugin tests, a real-pty plugin
+test, and a pty end-to-end control experiment through the core (including
+replay of recorded `invoke` events without hardware) run in normal CI.
+**No real PSP unit has been exercised yet**: `internal/status` records
+`complete` implementation with `synthetic` validation and `SIMULATED_ONLY`
+capability grades. Hardware bring-up must record the unresolved points before
+promotion to hardware validation.
+
+## Deferred and consequences
+
+- Readback capture remains deferred: polling V/A/W/L at 2400 baud yields
+  irregular few-Hz samples without timestamps, which does not meet the
+  `PowerBatch` fixed-period model or the project's clock-honesty rules. A later
+  phase needs its own timing/uncertainty design.
+- PSP-405/603 share the codec/profile table but are unverified on hardware.
+- Readback accuracy varies by model and serial-number range in the manual and
+  is not claimed by this control-only plugin.

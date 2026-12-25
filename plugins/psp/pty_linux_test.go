@@ -5,13 +5,22 @@ package psp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/faronov/hwlab/internal/app"
+	"github.com/faronov/hwlab/internal/config"
+	"github.com/faronov/hwlab/internal/experiment"
+	"github.com/faronov/hwlab/internal/policy"
 	"github.com/faronov/hwlab/internal/testutil"
+	"github.com/faronov/hwlab/internal/timeline"
+	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 )
 
 // openPTY returns the master side of a pseudo terminal and the path of its
@@ -115,6 +124,108 @@ func TestPluginOverPTY(t *testing.T) {
 	f.mu.Unlock()
 	if v != 1200 || i != 250 {
 		t.Errorf("device setpoints after close: v=%d i=%d", v, i)
+	}
+	waitOutput(t, f, false)
+}
+
+func testControlExperiment() *experiment.Experiment {
+	return &experiment.Experiment{
+		Name:     "psp-pty-control",
+		Duration: experiment.Duration(400 * time.Millisecond),
+		Devices: []experiment.DeviceSpec{{
+			Alias: "psu", Plugin: "psp", Device: "psu",
+			Requires: []string{pluginv1.CapPowerSource},
+			Config:   map[string]any{"dtr": false, "off_on_close": true, "timeout_ms": 1000.0},
+		}},
+		Steps: []experiment.Step{
+			{Name: "v", At: experiment.Duration(30 * time.Millisecond), Device: "psu", Call: "PowerSource.set_voltage", Args: map[string]any{"mv": 3300.0}},
+			{Name: "i", At: experiment.Duration(60 * time.Millisecond), Device: "psu", Call: "PowerSource.set_current_limit", Args: map[string]any{"ma": 1500.0}},
+			{Name: "on", At: experiment.Duration(90 * time.Millisecond), Device: "psu", Call: "PowerSource.set_output", Args: map[string]any{"on": true}},
+		},
+	}
+}
+
+// TestControlDeviceThroughCore runs the built plugin binary over a pty inside
+// a hwlab experiment: the three dangerous steps become invoke events on the
+// timeline, and off_on_close switches the output off when the run ends.
+func TestControlDeviceThroughCore(t *testing.T) {
+	ctx := context.Background()
+	master, slave := openPTY(t)
+	f := newFakePSP()
+	serveFake(t, master, f)
+	t.Setenv(HostsEnv, "psu="+slave)
+
+	cfg := config.Config{Home: t.TempDir(), PluginPaths: []string{testutil.BuildPlugin(t, "psp")}}
+	cfg.SessionsDir = filepath.Join(cfg.Home, "sessions")
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	a := app.New(cfg, log)
+	t.Cleanup(func() { a.Close(ctx) })
+
+	// Dangerous steps are refused before anything runs without confirmation.
+	if _, err := a.RunExperiment(ctx, testControlExperiment(), false); !policy.IsConfirmationRequired(err) {
+		t.Fatalf("unconfirmed run: want confirmation-required, got %v", err)
+	}
+	f.mu.Lock()
+	commands := f.commandCount
+	f.mu.Unlock()
+	if commands != 0 {
+		t.Fatalf("unconfirmed run sent %d commands", commands)
+	}
+
+	res, err := a.RunExperiment(ctx, testControlExperiment(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "complete" || res.Error != "" || len(res.Warnings) != 0 {
+		t.Fatalf("run: %+v", res)
+	}
+	evs, err := a.QueryTimeline(app.TimelineQuery{Session: res.SessionID, Types: []string{timeline.TypeInvoke}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 3 {
+		t.Fatalf("want 3 invoke events, got %d: %+v", len(evs), evs)
+	}
+	for _, e := range evs {
+		if e.Data["ok"] != true {
+			t.Errorf("step failed: %+v", e)
+		}
+	}
+	if evs[0].Data["step"] != "v" || evs[1].Data["step"] != "i" || evs[2].Data["step"] != "on" {
+		t.Errorf("step order: %+v", evs)
+	}
+	if got := evs[0].Data["result"].(map[string]any)["mv"]; got != 3300.0 {
+		t.Errorf("set_voltage result = %v: %+v", got, evs[0].Data)
+	}
+	if got := evs[2].Data["result"].(map[string]any)["on"]; got != true {
+		t.Errorf("set_output result = %v: %+v", got, evs[2].Data)
+	}
+
+	// Replay serves the recorded invoke events without the plugin or pty.
+	b := app.New(config.Config{Home: cfg.Home, SessionsDir: cfg.SessionsDir},
+		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { b.Close(ctx) })
+	if err := b.UseReplay(res.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := b.QueryTimeline(app.TimelineQuery{Session: res.SessionID, Types: []string{timeline.TypeInvoke}})
+	if err != nil || len(replayed) != 3 {
+		t.Fatalf("replayed invoke events: %d, %v", len(replayed), err)
+	}
+	for i := range replayed {
+		if replayed[i].Data["step"] != evs[i].Data["step"] || replayed[i].TimestampNs != evs[i].TimestampNs {
+			t.Errorf("replayed event %d differs: %+v vs %+v", i, replayed[i], evs[i])
+		}
+	}
+	if strings.TrimSpace(res.SessionID) == "" {
+		t.Error("missing session id")
+	}
+
+	f.mu.Lock()
+	v, i := f.voltageMV, f.currentMA
+	f.mu.Unlock()
+	if v != 3300 || i != 1500 {
+		t.Errorf("device setpoints v=%d i=%d", v, i)
 	}
 	waitOutput(t, f, false)
 }

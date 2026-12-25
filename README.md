@@ -29,6 +29,7 @@ refer to recorded evidence, not blanket validation of every adapter or target.
 | CLI and MCP server (stdio) | working, tested |
 | `fake` plugin (power, logic, 802.15.4 radio, debug) | working — drives CI and the integration test |
 | `ppk2` plugin (Nordic PPK2, pure Go) | **validated on real hardware**: ampere and source modes, 10 min at 100 kSa/s with no drops, reconnect — see [docs/notes/phase2-ppk2-results.md](docs/notes/phase2-ppk2-results.md). Calibration against a known load is not yet checked |
+| `psp` plugin (GW Instek PSP-2010 / PSP-405 / PSP-603 over RS-232, control-only `PowerSource`) | status, voltage/voltage-limit/current-limit/power-limit setpoints and output on/off with CONFIRM, model rating/resolution validation, `HWLAB_PSP_HOSTS` discovery, opt-in `off_on_close`; protocol golden/errata tests, fake device, real-pty plugin test and core control experiment with replay **tested without hardware only; no real PSP unit yet, manual relay-bit/format ambiguities flagged** — see [ADR 0053](docs/adr/0053-psp-2010-power-supply.md) |
 | `nrf802154` plugin (Nordic 802.15.4 sniffer) | **validated on real hardware** (nRF52840 DK): channel scan, pcapng/TAP capture, optional tshark decode; guarded, audited transmit with the zigbee-rs radio lab firmware and PCA10059 open-bootloader DFU are **tested against simulators only** — see [docs/hardware.md](docs/hardware.md) |
 | `jlink` plugin (`jlink-segger`: SEGGER J-Link via `JLinkExe`, RTT) | implemented via `JLinkExe`; **validated on two real probes (a J-Link OB and a SAM-ICE) with an nRF52840 and an EFR32MG1P: enumeration, selection by serial, connect, memory read, halt/resume/reset, registers, RTT data; writes unverified. FlashProgramming info/read/verify/backup/erase/program/restore with the same gating as `stlink` (token, `allow_*`, verified backup), tested against a simulated Commander; on hardware only an equivalent hand-written halted 1 MiB double read of an EFR32MG21; erase/program/restore never run on hardware** — see [ADR 0012](docs/adr/0012-jlink-debugprobe.md) |
 | `jlinknative` plugin (`jlink-native`, pure Go J-Link USB) | **validated on a real SAM-ICE class probe with an EFR32MG1P, no SEGGER process or library**: SWD, full Cortex-M debug (halt/resume/registers/SRAM/100 steps/breakpoints/watchpoint hit/resets), reconnect, unplug/replug, target-memory RTT identical to `jlink-segger`; JTAG implemented but untested, reset pin unsupported on the attached board, nRF52840 and multi-probe not yet run — see [ADR 0034](docs/adr/0034-native-jlink.md), [results](docs/notes/phase-native-jlink-results.md) |
@@ -135,6 +136,15 @@ after a capture that succeeded. When anything fails after the power-on the
 supply is switched off in any case, and the error says whether that worked.
 "MAY STILL BE ON" means: disconnect the DUT. In `ampere` mode `--voltage` is the
 calibration voltage and needs no confirmation.
+
+The GW Instek PSP power supplies (`psp`, control-only) are configured with
+`HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0` (GTL-232A-type RS-232 cable; DTR is
+asserted) or `HWLAB_PSP_FAKE=1` for a synthetic device, then driven with
+`hwlab invoke psp/psu PowerSource.set_voltage --arg mv=3300 --yes` or as
+control-device steps in an experiment (`off_on_close: true` sends `KOD` when
+the run closes the device). `status` is a one-shot snapshot; continuous
+readback capture is deferred. Remote mode locks the front panel until the
+`REM` key is pressed — see [ADR 0053](docs/adr/0053-psp-2010-power-supply.md).
 
 ### 3. Experiment
 
