@@ -649,6 +649,7 @@ Code, fixtures and passing tests are not hardware validation.
 - verified:
   - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay
   - one real PSP-2010 through a Prolific USB-RS232 adapter on /dev/ttyUSB0: status and safe cycle (5 V / 5 V limit / 100 mA / 1 W) passed, coupling and status formats logged (docs/notes/psp-2010-results.md)
+  - full hardware suite passed 2026-12-25: TestHardwarePSPStatusOnly, SafeCycle, DeferredCommands and EEP (33.2 s), output left off and safe settings restored
   - real PSP-2010 deferred-command probes: SUM/SIM/SPM (U20, I9.99/P199, P199/I9.95), SB±/SD± offsets and B/D/Q (D unpadded, Q 7 digits), KF/KN flags, SV±/SU±/SI±/SP± coarse and fine (10 mV/10 mA) increments, KO toggle with spacing, EEP command accepted (two power cycles retained post-EEP live settings; recall not demonstrated)
 - unverified:
   - PSP-405/603 on hardware

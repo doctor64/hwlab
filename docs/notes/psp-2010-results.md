@@ -13,10 +13,18 @@ HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 \
 
 HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 HWLAB_PSP_TEST_OUTPUT=1 \
   go test -tags=hardware ./plugins/psp -run TestHardwarePSPSafeCycle -v
+
+# Full hardware suite (all four tests; output control and EEP opt-in):
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 \
+HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_EEP=1 \
+  go test -tags=hardware ./plugins/psp -run Hardware -v -count=1
 ```
 
-Both tests pass on the unit (output off and left in remote mode). The safe
-cycle used 5 V, 5 V voltage limit, 100 mA current limit, 1 W power limit, then
+All four hardware tests pass (`TestHardwarePSPStatusOnly` 1.67 s,
+`TestHardwarePSPSafeCycle` 8.08 s, `TestHardwarePSPDeferredCommands` 19.47 s,
+`TestHardwarePSPEEP` 3.95 s; `ok ... 33.166s`). The unit was left with output
+off in remote mode and restored to the safe settings 5 V, 5 V voltage limit,
+100 mA current limit, 1 W power limit. The safe cycle used those limits, then
 switched KOE/KOD and verified `off_on_close`.
 
 ## Observed protocol behaviour
@@ -50,7 +58,8 @@ switched KOE/KOD and verified `off_on_close`.
   - `SI 1.105` → `L` `I1.11` (a third decimal was accepted and rounded to
     10 mA; no finer resolution was exposed).
   - `SI 10.00` → `L` `I9.99 P050` (requested 10.00 A came back as 9.99 A; the
-    returned status is authoritative). The `SIM` max command was not tested.
+    returned status is authoritative). `SIM`/`SUM`/`SPM` were tested in the
+    deferred-command run below (`SIM` → `I9.99/P199`).
 - **Limit coupling observed**:
   - after `SU 10` with `I9.99`: `P100`;
   - after `SI 5.00` with `U10`: `I5.00 P050`;

@@ -143,8 +143,13 @@ test, a pty end-to-end control experiment through the core (including replay
 of recorded `invoke` events) and hardware-tagged tests exist.
 
 On 2026-12-25 one real PSP-2010 was exercised through a Prolific USB-RS232
-adapter: `TestHardwarePSPStatusOnly`, `TestHardwarePSPSafeCycle`,
-`TestHardwarePSPDeferredCommands` and `TestHardwarePSPEEP` passed. This
+adapter: the full hardware suite
+
+    HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_EEP=1 \
+      go test -tags=hardware ./plugins/psp -run Hardware -v -count=1
+
+passed (`TestHardwarePSPStatusOnly`, `TestHardwarePSPSafeCycle`,
+`TestHardwarePSPDeferredCommands` and `TestHardwarePSPEEP`; 33.2 s total). This
 verified status, setpoints, voltage/current/power limits, KOE/KOD with settle
 delay, `off_on_close`, coupling, A-format `CR CR LF`/leading-zero replies,
 `SUM`/`SIM`/`SPM`, `SB±`/`SD±` offsets with `B`/`D`/`Q` queries, `KF`/`KN`,
