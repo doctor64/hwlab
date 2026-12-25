@@ -231,8 +231,9 @@ func TestParseStatusManualExample(t *testing.T) {
 	if s.VoltageLimitV != 40 || s.CurrentLimitA != 5 || s.PowerLimitW != 200 {
 		t.Errorf("limits: %+v", s)
 	}
-	// L section: f1 0=on, 1=off; its example describes F101100 as relay off.
-	if s.OutputOn || s.Overtemperature || !s.FineStep || !s.WheelUnlocked || s.Remote || s.PanelLocked {
+	// Hardware verified f1 0=off, 1=on in both L and F; the manual's L example
+	// description (and L table) is wrong.
+	if !s.OutputOn || s.Overtemperature || !s.FineStep || !s.WheelUnlocked || s.Remote || s.PanelLocked {
 		t.Errorf("flags: %+v", s)
 	}
 	if s.Raw != "101100" || s.Reply != reply {
@@ -267,7 +268,7 @@ func TestParseStatusFormatsAndVariants(t *testing.T) {
 		s.VoltageLimitV != 20 || s.CurrentLimitA != 10 || s.PowerLimitW != 200 {
 		t.Errorf("values: %+v", s)
 	}
-	if !s.OutputOn || s.Overtemperature || !s.FineStep || s.WheelUnlocked || !s.Remote || !s.PanelLocked {
+	if s.OutputOn || s.Overtemperature || !s.FineStep || s.WheelUnlocked || !s.Remote || !s.PanelLocked {
 		t.Errorf("flags: %+v", s)
 	}
 
@@ -281,23 +282,31 @@ func TestParseStatusFormatsAndVariants(t *testing.T) {
 	}
 }
 
-func TestParseStatusAndFlagsRelayContradiction(t *testing.T) {
-	// The same bit pattern is described as relay off in the L section and
-	// relay on in the F section. Both parsers keep their section's mapping,
-	// and Raw preserves the truth for hardware bring-up.
-	s, err := ParseStatus("V01.00A0.000W000.0U20I10.00P200F101100")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := ParseFlags("F101100")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.OutputOn || !f.OutputOn {
-		t.Errorf("relay contradiction not preserved: L=%v F=%v", s.OutputOn, f.OutputOn)
-	}
-	if s.Raw != f.Raw || f.Raw != "101100" {
-		t.Errorf("raw flags: L=%q F=%q", s.Raw, f.Raw)
+func TestParseStatusAndFlagsRelayHardwareVerified(t *testing.T) {
+	// The manual describes the same bit pattern as relay off in the L section
+	// and relay on in the F section. Hardware showed both L and F use 0=off,
+	// 1=on; both parsers follow the F convention and preserve the raw bits.
+	for _, tc := range []struct {
+		flags string
+		on    bool
+	}{
+		{"101100", true},
+		{"000010", false},
+	} {
+		s, err := ParseStatus("V01.00A0.000W000.0U20I10.00P200F" + tc.flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := ParseFlags("F" + tc.flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.OutputOn != tc.on || f.OutputOn != tc.on {
+			t.Errorf("F%s: L output_on=%v F output_on=%v, want %v", tc.flags, s.OutputOn, f.OutputOn, tc.on)
+		}
+		if s.Raw != f.Raw || f.Raw != tc.flags {
+			t.Errorf("raw flags: L=%q F=%q", s.Raw, f.Raw)
+		}
 	}
 }
 

@@ -124,9 +124,10 @@ func (p Profile) ValidatePowerW(w int) error {
 // Flags is the decoded status byte Ff1f2f3f4f5f6.
 //
 // The manual contradicts itself about the relay bit: the L table and example
-// say f1 0=on, 1=off, while the F table and example say f1 0=off, 1=on.
-// ParseStatus and ParseFlags therefore decode f1 in opposite directions until
-// a hardware probe settles it. Raw always preserves the six raw bits.
+// say f1 0=on, 1=off, while the F table and example say f1 0=off, 1=on. A real
+// PSP-2010 probe (2026-12-25) showed that both L and F report f1 0=off, 1=on
+// (KOE changes f1 0 -> 1; KOD changes it back after the output-off delay), so
+// both parsers use the F convention. Raw preserves the six raw bits.
 type Flags struct {
 	OutputOn        bool
 	Overtemperature bool
@@ -421,8 +422,8 @@ func ParseStatus(reply string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	// The L section documents f1 as 0=on, 1=off (its example agrees).
-	flags.OutputOn = !flags.OutputOn
+	// Hardware verified that the L reply uses the same convention as F
+	// (f1 0=off, 1=on); the L section table and example are wrong.
 	s.Flags = flags
 	return s, nil
 }

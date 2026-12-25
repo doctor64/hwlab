@@ -95,10 +95,11 @@ checks. The plugin probes by sending `L\r` and requires a strictly parseable
   `L` example shows `I5.00`. Both 2- and 3-decimal current limits parse.
 - Manual errata: `SD-` syntax shows `SB-` / hex `53 42 2D 0D`; the codec uses
   corrected `SD-` (`53 44 2D 0D`). The `D` table header says `Bbbb`.
-- Relay bit `f1` polarity contradicts between sections: `L` says 0=on, 1=off
-  (its example agrees), `F` says 0=off, 1=on (its example agrees).
-  `ParseStatus` follows `L`, `ParseFlags` follows `F`; both expose raw bits and
-  the `status` result includes `raw_flags` and `raw` for hardware bring-up.
+- Relay bit `f1` polarity contradicts between manual sections: `L` says 0=on,
+  1=off (its example agrees), `F` says 0=off, 1=on (its example agrees). A
+  hardware run on 2026-12-25 resolved it: both `L` and `F` use **0=off, 1=on**.
+  `ParseStatus` and `ParseFlags` both follow the `F` convention; the manual's
+  `L` table/example is wrong. Raw bits remain in `status.raw_flags`/`raw`.
 
 ### Transport, remote mode and safety
 
@@ -112,22 +113,37 @@ checks. The plugin probes by sending `L\r` and requires a strictly parseable
   Experiments configure voltage/limits first, then `set_output`.
 - `CloseDevice` never changes output by default, so a transient
   `hwlab invoke psp/psu PowerSource.set_output on=true` persists. Experiments
-  can set `off_on_close: true`; close sends `KOD` and waits ~50 ms for the
-  4-byte command at 2400 baud before closing the port.
+  can set `off_on_close: true`; close sends `KOD` and waits 500 ms before
+  closing the port. Hardware showed the output-off status flag changes only
+  ~0.3–0.4 s after `KOD`; `set_output on=false` also waits 500 ms before its
+  follow-up `L`, so the returned snapshot is not stale.
+- The read-only `L` probe at open retries up to 3 times: the first probe after
+  a fresh adapter open once had a corrupted leading field while immediate
+  retries were clean.
 - Editing voltage limit, current limit or power limit auto-adjusts the coupled
-  power/current limit. Setters return the post-command `L` snapshot; callers
-  must not assume two coupled limits are independently settable. Exact order
-  and effective values are a hardware-probe item.
+  power/current limit (hardware confirmed `SU` and `SI` adjust `P`; `SP`
+  adjusts `I`). Setters return the post-command `L` snapshot; callers must not
+  assume two coupled limits are independently settable.
+- `V` reports the voltage value/clamped setpoint even with output off, so it is
+  not an output-on indicator. Requested `SI 10.00` came back as `I9.99`; the
+  post-command `status` is authoritative. See
+  `docs/notes/psp-2010-results.md` for the raw observations.
 
 ## Validation status
 
 Protocol golden/errata tests, fake-device plugin tests, a real-pty plugin
-test, and a pty end-to-end control experiment through the core (including
-replay of recorded `invoke` events without hardware) run in normal CI.
-**No real PSP unit has been exercised yet**: `internal/status` records
-`complete` implementation with `synthetic` validation and `SIMULATED_ONLY`
-capability grades. Hardware bring-up must record the unresolved points before
-promotion to hardware validation.
+test, a pty end-to-end control experiment through the core (including replay
+of recorded `invoke` events) and hardware-tagged tests exist.
+
+On 2026-12-25 one real PSP-2010 was exercised through a Prolific USB-RS232
+adapter: `TestHardwarePSPStatusOnly` and `TestHardwarePSPSafeCycle` passed
+(status, setpoints, voltage/current/power limits, KOE/KOD with settle delay,
+`off_on_close`, coupling observations; A-format `CR CR LF` and leading-zero
+readback observed). Results: `docs/notes/psp-2010-results.md`. `internal/status`
+therefore records `complete` implementation with `real-hardware-partial`
+validation; PSP-405/603, non-A format on hardware, 9600 baud, `SIM`/EEP/offset/
+step commands and readback capture remain unverified. The unit was left with
+output off and in remote mode.
 
 ## Deferred and consequences
 
@@ -135,6 +151,7 @@ promotion to hardware validation.
   irregular few-Hz samples without timestamps, which does not meet the
   `PowerBatch` fixed-period model or the project's clock-honesty rules. A later
   phase needs its own timing/uncertainty design.
-- PSP-405/603 share the codec/profile table but are unverified on hardware.
+- Setpoints, static limits and coupling were only exercised on one PSP-2010;
+  PSP-405/603 share the codec/profile table but are unverified on hardware.
 - Readback accuracy varies by model and serial-number range in the manual and
   is not claimed by this control-only plugin.

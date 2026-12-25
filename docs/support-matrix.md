@@ -32,7 +32,7 @@ Code, fixtures and passing tests are not hardware validation.
 | picoscope: simulated device | complete | synthetic | synthetic | native | no |
 | picoscope: PicoSDK (ps2000a/ps5000a/…) | missing | untested | none | vendor-sdk | would need cgo or a purego loader |
 | ppk2: native serial protocol | complete | real-hardware-partial | real | native | linux/windows: no; darwin: only for VID/PID discovery (IOKit via go.bug.st/serial/enumerator) |
-| psp: vendor ASCII serial protocol over plugins/uart ports | complete | synthetic | synthetic | native | no |
+| psp: vendor ASCII serial protocol over plugins/uart ports | complete | real-hardware-partial | synthetic | native | no |
 | saleae: Logic 2 Automation gRPC | complete | real-hardware-partial | real | vendor-sdk | no |
 | scpi: generic SCPI over TCP/serial | complete | synthetic | synthetic | native | no (TCP never needed cgo; serial is pure Go since the uart split) |
 | scpi: Rigol profile | partial | synthetic | synthetic | native | no |
@@ -637,28 +637,31 @@ Code, fixtures and passing tests are not hardware validation.
 
 **vendor ASCII serial protocol over plugins/uart ports**
 
-- implementation: complete; validation: synthetic; dependency: native (plugins/uart serial port layer (8N1, DTR); a GTL-232A-type RS-232 cable or compatible adapter with DTR wired to pin 4; no vendor library, SCPI stack or external tool)
+- implementation: complete; validation: real-hardware-partial; dependency: native (plugins/uart serial port layer (8N1, DTR); a GTL-232A-type RS-232 cable or compatible adapter with DTR wired to pin 4; no vendor library, SCPI stack or external tool)
 - capabilities:
 
   | Capability | Status | Evidence |
   |---|---|---|
-  | PowerSource.status (L query: readback, limits, flags, raw reply) | SIMULATED_ONLY | parsed and exercised against an in-process model and a pty; relay/status bit polarity in the manual is contradictory until a hardware probe |
-  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | SIMULATED_ONLY | range and resolution validation per model rating (PSP-2010/405/603), followed by an L readback |
-  | PowerSource.set_output (KOE/KOD) | SIMULATED_ONLY | output persists across a transient invoke; opt-in off_on_close switches it off at close |
+  | PowerSource.status (L query: readback, limits, flags, raw reply) | REAL_HW_VERIFIED | real PSP-2010: L/V/I/U/P/F replies in A format (CR CR LF, leading-zero V05.00); relay bit f1 0=off 1=on in both L and F verified by KOE/KOD |
+  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | REAL_HW_VERIFIED | real PSP-2010: SV/SU/SI/SP accepted and echoed in L; SU and SI adjust P, SP adjusts I observed; SI 1.105 rounded to I1.11; SI 10.00 came back I9.99 |
+  | PowerSource.set_output (KOE/KOD) | REAL_HW_VERIFIED | real PSP-2010: KOE/KOD toggled the output flag; KOD flag latency ~0.3-0.4 s handled with a 500 ms settle; off_on_close close/reopen left output off |
 
 - verified:
-  - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay without hardware (plugins/psp)
+  - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay
+  - one real PSP-2010 through a Prolific USB-RS232 adapter on /dev/ttyUSB0: status and safe cycle (5 V / 5 V limit / 100 mA / 1 W) passed, coupling and status formats logged (docs/notes/psp-2010-results.md)
 - unverified:
-  - any real PSP unit
-  - relay/status bit polarity (manual L and F sections disagree)
-  - exact parameter padding/width at boundaries (e.g. SI at 10.00 A)
-  - whether finer SI precision than 10 mA is accepted
-  - SI/SP/SU coupling order and whether V reports the setpoint while the output is off
+  - PSP-405/603 on hardware
+  - non-A response format (CR LF, V5.00) on hardware
   - 9600 baud operation
+  - SIM/SUM/SPM, EEP, offsets, step mode, increment commands and KO
+  - full 10 A setting: SI 10.00 returned I9.99 and SIM was not tested
+  - readback accuracy against a reference meter
 - known gaps:
   - control-only MVP: no readback capture stream or timeline measurements (status is a one-shot snapshot)
   - no offset, step-mode, increment or EEP methods yet
-  - 2400 baud: each status exchange takes about 0.2 s on the wire
+  - 2400 baud: each L exchange takes about 0.28 s on the wire
+  - KOD status/off transition takes ~0.3-0.4 s; plugin waits 500 ms before reading/closing
+  - V reports the voltage value/clamped setpoint even while output is off
   - remote mode persists after close and is only cleared with the front-panel REM key
 
 ### saleae — Saleae Logic (via Logic 2 Automation)

@@ -17,6 +17,10 @@ import (
 // fakePSP is an in-process model of the serial protocol, used by tests and by
 // HWLAB_PSP_FAKE=1. It models the command grammar and the status/limit
 // registers, not the supply's analogue behaviour.
+//
+// The relay bit follows the hardware-verified convention (f1 0=off, 1=on in
+// both L and F); output-off is immediate in the model while real hardware
+// needs a settle delay before its status flag changes.
 type fakePSP struct {
 	mu sync.Mutex
 
@@ -213,20 +217,12 @@ func (f *fakePSP) reply(payload string) {
 	f.tx = append(f.tx, '\r', '\n')
 }
 
-// flagBits renders the six status digits. L semantics: f1 0=on, 1=off;
-// F semantics: f1 0=off, 1=on. The fake follows the L convention for L and
-// the F convention for F.
-func (f *fakePSP) flagBits(forF bool) string {
-	on := byte('1')
-	if !f.outputOn {
-		on = '0'
-	}
-	if !forF {
-		if f.outputOn {
-			on = '0'
-		} else {
-			on = '1'
-		}
+// flagBits renders the six status digits using the hardware-verified
+// convention for both L and F: f1 0=off, 1=on.
+func (f *fakePSP) flagBits(_ bool) string {
+	on := byte('0')
+	if f.outputOn {
+		on = '1'
 	}
 	out := []byte{on, '0', '0', '0', '0', '0'}
 	if f.overtemp {

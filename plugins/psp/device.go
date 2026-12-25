@@ -18,8 +18,15 @@ const (
 	// DefaultTimeout covers a 2400 baud reply (an L line is ~50 bytes, about
 	// 0.21 s on the wire) plus device processing.
 	DefaultTimeout = 2 * time.Second
+	// outputOffSettle is how long a real PSP-2010 takes to reflect KOD in the
+	// net status flag (observed 0.3-0.4 s).
+	outputOffSettle = 500 * time.Millisecond
 	// maxReplyBytes bounds a response line; valid replies are < 64 bytes.
 	maxReplyBytes = 256
+	// probeAttempts bounds retries of the read-only L probe at open; the first
+	// reply after a fresh adapter open was once corrupted in its first field.
+	probeAttempts   = 3
+	probeRetryDelay = 100 * time.Millisecond
 )
 
 // Port is the serial line the PSP plugin needs. plugins/uart's Port satisfies
@@ -82,11 +89,19 @@ func openDevice(open Opener, e Entry, opts options) (*device, error) {
 		timeout:    opts.timeout,
 		offOnClose: opts.offOnClose,
 	}
-	if _, err := d.status(); err != nil {
-		_ = port.Close()
-		return nil, fmt.Errorf("probe with L failed (want a GW Instek PSP on %s at %d 8N1; use a GTL-232A-type cable with DTR wired to pin 4, and check permissions): %w", opts.path, opts.baud, err)
+	var probeErr error
+	for attempt := 0; attempt < probeAttempts; attempt++ {
+		if _, err := d.status(); err == nil {
+			return d, nil
+		} else {
+			probeErr = err
+		}
+		if attempt+1 < probeAttempts {
+			time.Sleep(probeRetryDelay)
+		}
 	}
-	return d, nil
+	_ = port.Close()
+	return nil, fmt.Errorf("probe with L failed (want a GW Instek PSP on %s at %d 8N1; use a GTL-232A-type cable with DTR wired to pin 4, and check permissions): %w", opts.path, opts.baud, probeErr)
 }
 
 // status sends L and returns the decoded reply.
@@ -104,6 +119,11 @@ func (d *device) execute(command string) (protocol.Status, error) {
 	if command != "" {
 		if err := d.writeLocked(command); err != nil {
 			return protocol.Status{}, err
+		}
+		if command == protocol.OutputOff() {
+			// The output-off relay/status changes ~0.3-0.4 s after KOD; an
+			// immediate L would return the stale output_on value.
+			time.Sleep(outputOffSettle)
 		}
 	}
 	return d.statusLocked()
@@ -183,9 +203,10 @@ func (d *device) close() error {
 	if d.offOnClose {
 		offErr = d.writeLocked(protocol.OutputOff())
 		if offErr == nil {
-			// KOD is 4 bytes (about 17 ms at 2400 baud); give the UART time
-			// to transmit before Close drops the line.
-			time.Sleep(50 * time.Millisecond)
+			// KOD takes ~0.3-0.4 s to switch the output off; wait before
+			// Close drops the line so the unit is really off before the
+			// port disappears.
+			time.Sleep(outputOffSettle)
 		}
 	}
 	closeErr := d.port.Close()
