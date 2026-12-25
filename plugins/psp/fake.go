@@ -15,12 +15,19 @@ import (
 )
 
 // fakePSP is an in-process model of the serial protocol, used by tests and by
-// HWLAB_PSP_FAKE=1. It models the command grammar and the status/limit
-// registers, not the supply's analogue behaviour.
+// HWLAB_PSP_FAKE=1. It models the command grammar, status/limit registers and
+// the hardware-observed couplings/quirks (not the analogue output or load).
 //
-// The relay bit follows the hardware-verified convention (f1 0=off, 1=on in
-// both L and F); output-off is immediate in the model while real hardware
-// needs a settle delay before its status flag changes.
+// Modelled hardware behaviour:
+//   - A response format (CR CR LF; leading-zero V05.00 in both formats)
+//   - f1 relay bit: 0=off, 1=on in both L and F
+//   - V readback reports the clamped setpoint even while output is off
+//   - SU/SI adjust P; SP adjusts I; SIM truncates P; SP 200/SPM clamp P to 199
+//     and SI 10.00 clamps to 9.99 A (PSP-2010 observations)
+//   - offsets B/D are unpadded (D50), Q has 7 trailing digits (Q0000000);
+//     remote offset commands change values but cannot enable Q bits
+//   - increments: SV coarse 1 V / fine 10 mV; SI coarse 100 mA / fine 10 mA
+//     (matching manual examples and hardware, not the manual's 1 mV/1 mA prose)
 type fakePSP struct {
 	mu sync.Mutex
 
@@ -31,6 +38,10 @@ type fakePSP struct {
 	voltageLimit  int
 	currentMA     int
 	powerW        int
+	offsetPlus    int
+	offsetMinus   int
+	offsetPlusOn  bool
+	offsetMinusOn bool
 	outputOn      bool
 	overtemp      bool
 	fineStep      bool
@@ -52,10 +63,71 @@ func newFakePSP() *fakePSP {
 		profile:       prof,
 		baud:          DefaultBaud,
 		voltageLimit:  prof.MaxVoltageLimitV,
-		currentMA:     prof.MaxCurrentMA,
-		powerW:        prof.MaxPowerW,
+		currentMA:     fakeMaxCurrentMA(prof),
+		powerW:        fakeMaxPowerW(prof),
+		offsetPlus:    100,
+		offsetMinus:   50,
 		wheelUnlocked: true,
 	}
+}
+
+// fakeMaxCurrentMA models the observed 10.00 A clamp to 9.99 A on PSP-2010.
+func fakeMaxCurrentMA(p protocol.Profile) int {
+	if p.MaxCurrentMA > 9990 {
+		return 9990
+	}
+	return p.MaxCurrentMA
+}
+
+// fakeMaxPowerW models the observed 200 W limit results at 199 W.
+func fakeMaxPowerW(p protocol.Profile) int {
+	if p.MaxPowerW > 199 {
+		return 199
+	}
+	return p.MaxPowerW
+}
+
+func clampInt(v, min, max int) int {
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+func quantizeCurrentMA(ma int) int {
+	return int(math.Round(float64(ma)/10.0)) * 10
+}
+
+func (f *fakePSP) voltageReadbackMV() int {
+	if f.voltageLimit <= 0 {
+		return 0
+	}
+	v := f.voltageMV
+	if v > f.voltageLimit*1000 {
+		v = f.voltageLimit * 1000
+	}
+	return clampInt(v, 0, f.profile.MaxVoltageMV)
+}
+
+func (f *fakePSP) updatePowerFromLimits() {
+	if f.voltageLimit <= 0 || f.currentMA <= 0 {
+		f.powerW = 0
+		return
+	}
+	p := int(math.Round(float64(f.voltageLimit) * float64(f.currentMA) / 1000.0))
+	f.powerW = clampInt(p, 0, f.profile.MaxPowerW)
+}
+
+func (f *fakePSP) updateCurrentFromPower() {
+	if f.voltageLimit <= 0 {
+		f.currentMA = 0
+		return
+	}
+	ma := int(math.Round(float64(f.powerW) * 1000.0 / float64(f.voltageLimit)))
+	f.currentMA = clampInt(quantizeCurrentMA(ma), 0, fakeMaxCurrentMA(f.profile))
 }
 
 func (f *fakePSP) SetDTR(on bool) error {
@@ -138,15 +210,17 @@ func (f *fakePSP) handle(cmd string) {
 	if len(fields) == 0 {
 		return
 	}
+	vstep := 1000
+	cstep := 100 // SI coarse: +100 mA; fine: +10 mA (manual examples/observed)
+	if f.fineStep {
+		vstep = 10 // SV fine: +10 mV (observed, not manual prose 1 mV)
+		cstep = 10
+	}
 	switch fields[0] {
 	case "L":
 		f.reply(f.statusLine())
 	case "V":
-		v := 0.0
-		if f.outputOn {
-			v = float64(f.voltageMV) / 1000
-		}
-		f.reply(fmt.Sprintf("V%05.2f", v))
+		f.reply(fmt.Sprintf("V%05.2f", float64(f.voltageReadbackMV())/1000))
 	case "A":
 		f.reply("A0.000")
 	case "W":
@@ -156,39 +230,67 @@ func (f *fakePSP) handle(cmd string) {
 	case "I":
 		f.reply("I" + strconv.FormatFloat(float64(f.currentMA)/1000, 'f', 2, 64))
 	case "P":
-		f.reply(fmt.Sprintf("P%03d", f.powerW))
+		f.reply(fmt.Sprintf("P%d", f.powerW))
 	case "F":
-		f.reply("F" + f.flagBits(true))
+		f.reply("F" + f.flagBits())
 	case "B":
-		f.reply("B150")
+		f.reply(fmt.Sprintf("B%d", f.offsetPlus))
 	case "D":
-		f.reply("D050")
+		f.reply(fmt.Sprintf("D%d", f.offsetMinus))
 	case "Q":
-		f.reply("Q000000")
+		f.reply(fmt.Sprintf("Q%d%d00000", boolBit(f.offsetMinusOn), boolBit(f.offsetPlusOn)))
 	case "SV":
 		if v, ok := argFloat(fields); ok {
-			f.voltageMV = int(math.Round(v * 1000))
+			f.voltageMV = clampInt(int(math.Round(v*1000)), 0, f.profile.MaxVoltageMV)
 		}
 	case "SU":
 		if v, ok := argFloat(fields); ok {
-			f.voltageLimit = int(math.Round(v))
+			f.voltageLimit = clampInt(int(math.Round(v)), 0, f.profile.MaxVoltageLimitV)
+			f.updatePowerFromLimits()
 		}
 	case "SI":
 		if v, ok := argFloat(fields); ok {
-			f.currentMA = int(math.Round(v * 1000))
+			ma := quantizeCurrentMA(int(math.Round(v * 1000)))
+			f.currentMA = clampInt(ma, 0, fakeMaxCurrentMA(f.profile))
+			f.updatePowerFromLimits()
 		}
 	case "SP":
 		if v, ok := argFloat(fields); ok {
-			f.powerW = int(math.Round(v))
+			f.powerW = clampInt(int(math.Round(v)), 0, fakeMaxPowerW(f.profile))
+			f.updateCurrentFromPower()
 		}
-	case "SV+", "SV-", "SU+", "SU-", "SI+", "SI-", "SP+", "SP-":
-		// Increment commands are not exposed in the MVP.
+	case "SV+":
+		f.voltageMV = clampInt(f.voltageMV+vstep, 0, f.profile.MaxVoltageMV)
+	case "SV-":
+		f.voltageMV = clampInt(f.voltageMV-vstep, 0, f.profile.MaxVoltageMV)
+	case "SU+":
+		f.voltageLimit = clampInt(f.voltageLimit+1, 0, f.profile.MaxVoltageLimitV)
+		f.updatePowerFromLimits()
+	case "SU-":
+		f.voltageLimit = clampInt(f.voltageLimit-1, 0, f.profile.MaxVoltageLimitV)
+		f.updatePowerFromLimits()
+	case "SI+":
+		f.currentMA = clampInt(f.currentMA+cstep, 0, fakeMaxCurrentMA(f.profile))
+		f.updatePowerFromLimits()
+	case "SI-":
+		f.currentMA = clampInt(f.currentMA-cstep, 0, fakeMaxCurrentMA(f.profile))
+		f.updatePowerFromLimits()
+	case "SP+":
+		f.powerW = clampInt(f.powerW+1, 0, fakeMaxPowerW(f.profile))
+		f.updateCurrentFromPower()
+	case "SP-":
+		f.powerW = clampInt(f.powerW-1, 0, fakeMaxPowerW(f.profile))
+		f.updateCurrentFromPower()
 	case "SUM":
 		f.voltageLimit = f.profile.MaxVoltageLimitV
+		f.updatePowerFromLimits()
 	case "SIM":
-		f.currentMA = f.profile.MaxCurrentMA
+		f.currentMA = fakeMaxCurrentMA(f.profile)
+		// Hardware SIM showed P199 at U20 (truncated product, unlike SI).
+		f.powerW = clampInt(int(math.Floor(float64(f.voltageLimit)*float64(f.currentMA)/1000.0)), 0, f.profile.MaxPowerW)
 	case "SPM":
-		f.powerW = f.profile.MaxPowerW
+		f.powerW = fakeMaxPowerW(f.profile)
+		f.updateCurrentFromPower()
 	case "KF":
 		f.fineStep = true
 	case "KN":
@@ -201,7 +303,22 @@ func (f *fakePSP) handle(cmd string) {
 		f.outputOn = false
 	case "EEP":
 		// Nothing to persist in the model.
+	case "SB+":
+		f.offsetPlus = clampInt(f.offsetPlus+1, 100, 150)
+	case "SB-":
+		f.offsetPlus = clampInt(f.offsetPlus-1, 100, 150)
+	case "SD+":
+		f.offsetMinus = clampInt(f.offsetMinus+1, 50, 100)
+	case "SD-":
+		f.offsetMinus = clampInt(f.offsetMinus-1, 50, 100)
 	}
+}
+
+func boolBit(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func argFloat(fields []string) (float64, bool) {
@@ -213,13 +330,14 @@ func argFloat(fields []string) (float64, bool) {
 }
 
 func (f *fakePSP) reply(payload string) {
+	// A response format observed on the unit: CR CR LF.
 	f.tx = append(f.tx, payload...)
-	f.tx = append(f.tx, '\r', '\n')
+	f.tx = append(f.tx, '\r', '\r', '\n')
 }
 
 // flagBits renders the six status digits using the hardware-verified
 // convention for both L and F: f1 0=off, 1=on.
-func (f *fakePSP) flagBits(_ bool) string {
+func (f *fakePSP) flagBits() string {
 	on := byte('0')
 	if f.outputOn {
 		on = '1'
@@ -244,14 +362,11 @@ func (f *fakePSP) flagBits(_ bool) string {
 }
 
 func (f *fakePSP) statusLine() string {
-	v := 0.0
-	if f.outputOn {
-		v = float64(f.voltageMV) / 1000
-	}
+	v := float64(f.voltageReadbackMV()) / 1000
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "V%05.2fA%05.3fW%05.1fU%02dI%sP%03dF%s",
 		v, 0.0, 0.0, f.voltageLimit,
 		strconv.FormatFloat(float64(f.currentMA)/1000, 'f', 2, 64),
-		f.powerW, f.flagBits(false))
+		f.powerW, f.flagBits())
 	return b.String()
 }

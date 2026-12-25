@@ -17,6 +17,7 @@ import (
 
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/pkg/pluginsdk"
+	"github.com/faronov/hwlab/plugins/psp/protocol"
 )
 
 func newTestPlugin(f *fakePSP) *Plugin {
@@ -168,7 +169,7 @@ func TestDeviceStatusAndSetpoints(t *testing.T) {
 	defer func() { _ = p.CloseDevice(ctx, "psu") }()
 
 	res := mustInvoke(t, p, "psu", "status", nil)
-	if res["voltage_v"] != 0.0 || res["power_limit_w"] != 200.0 || res["output_on"] != false {
+	if res["voltage_v"] != 0.0 || res["power_limit_w"] != 199.0 || res["current_limit_a"] != 9.99 || res["output_on"] != false {
 		t.Errorf("status = %#v", res)
 	}
 	if s, _ := res["raw"].(string); !strings.HasPrefix(s, "V00.00") || !strings.Contains(s, "F") {
@@ -183,8 +184,8 @@ func TestDeviceStatusAndSetpoints(t *testing.T) {
 		t.Errorf("set_voltage result = %#v, state %d", res, f.voltageMV)
 	}
 	st := res["status"].(map[string]any)
-	if st["voltage_v"] != 0.0 {
-		t.Errorf("voltage readback with output off = %v", st["voltage_v"])
+	if st["voltage_v"] != 3.3 {
+		t.Errorf("voltage readback with output off = %v, want 3.3 (clamped setpoint)", st["voltage_v"])
 	}
 
 	res = mustInvoke(t, p, "psu", "set_voltage_limit", map[string]any{"v": 12.0})
@@ -256,7 +257,7 @@ func TestValidationErrors(t *testing.T) {
 		}
 	}
 	// Nothing above may have reached the output.
-	if f.outputOn || f.voltageMV != 0 || f.currentMA != 10000 || f.powerW != 200 || f.voltageLimit != 20 {
+	if f.outputOn || f.voltageMV != 0 || f.currentMA != 9990 || f.powerW != 199 || f.voltageLimit != 20 {
 		t.Errorf("state changed after rejected args: %+v", f)
 	}
 }
@@ -1026,7 +1027,7 @@ func TestConcurrentMixedInvokes(t *testing.T) {
 		t.Errorf("concurrent invoke: %v", err)
 	}
 	res := mustInvoke(t, p, "psu", "status", nil)
-	if got := res["current_limit_a"]; got != 0.1 && got != 0.2 {
+	if got := res["current_limit_a"]; got != 0.05 && got != 0.1 && got != 0.2 {
 		t.Errorf("current_limit_a = %v after concurrent setters", got)
 	}
 	if got := res["voltage_limit_v"]; got != 10.0 {
@@ -1153,7 +1154,7 @@ func TestSetterResultsExposeRequestedAndEffective(t *testing.T) {
 		args                map[string]any
 		wantReq, wantEff    any
 	}{
-		{"set_voltage", "mv", "voltage_v", map[string]any{"mv": 3300.0}, 3300.0, 0.0},
+		{"set_voltage", "mv", "voltage_v", map[string]any{"mv": 3300.0}, 3300.0, 3.3},
 		{"set_voltage_limit", "v", "voltage_limit_v", map[string]any{"v": 12.0}, 12.0, 12.0},
 		{"set_current_limit", "ma", "current_limit_a", map[string]any{"ma": 1500.0}, 1500.0, 1.5},
 		{"set_power_limit", "w", "power_limit_w", map[string]any{"w": 50.0}, 50.0, 50.0},
@@ -1820,4 +1821,205 @@ func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func fakeDevice(t *testing.T) (*fakePSP, *device) {
+	t.Helper()
+	f := newFakePSP()
+	if err := f.SetDTR(true); err != nil {
+		t.Fatal(err)
+	}
+	return f, &device{port: f, timeout: time.Second}
+}
+
+func fakeSend(t *testing.T, d *device, cmd string) {
+	t.Helper()
+	if err := d.writeLocked(cmd + "\r"); err != nil {
+		t.Fatalf("write %q: %v", cmd, err)
+	}
+}
+
+func fakeStatus(t *testing.T, d *device) protocol.Status {
+	t.Helper()
+	st, err := d.status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func fakeQuery(t *testing.T, d *device, cmd string) string {
+	t.Helper()
+	line, err := d.queryLocked(cmd + "\r")
+	if err != nil {
+		t.Fatalf("query %q: %v", cmd, err)
+	}
+	return line
+}
+
+// TestFakePSPHardwareFidelity covers the hardware quirks the synthetic device
+// models so unit tests do not rely on unphysical defaults.
+func TestFakePSPHardwareFidelity(t *testing.T) {
+	// A-format terminator CR CR LF.
+	_, rawDev := fakeDevice(t)
+	if err := rawDev.writeLocked("L\r"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 128)
+	n, err := rawDev.port.Read(buf)
+	if err != nil || n == 0 {
+		t.Fatalf("read raw L: %d %v", n, err)
+	}
+	if raw := string(buf[:n]); !strings.HasSuffix(raw, "\r\r\n") || !strings.HasPrefix(raw, "V00.00") {
+		t.Errorf("raw L = %q, want A-format CR CR LF and leading-zero V00.00", raw)
+	}
+
+	// Initial limits and V readback while output off.
+	_, d := fakeDevice(t)
+	st := fakeStatus(t, d)
+	if st.VoltageV != 0 || st.VoltageLimitV != 20 || st.CurrentLimitA != 9.99 || st.PowerLimitW != 199 || st.OutputOn {
+		t.Fatalf("initial status = %+v", st)
+	}
+	fakeSend(t, d, "SV 5.00")
+	if st = fakeStatus(t, d); st.VoltageV != 5 {
+		t.Errorf("V readback while output off = %v, want 5.00", st.VoltageV)
+	}
+	fakeSend(t, d, "SU 05")
+	fakeSend(t, d, "SV 20.00")
+	if st = fakeStatus(t, d); st.VoltageV != 5 || st.VoltageLimitV != 5 {
+		t.Errorf("SV clamped by U: V=%v U=%d", st.VoltageV, st.VoltageLimitV)
+	}
+
+	// SI rounding and clamping, and coupling to P.
+	fakeSend(t, d, "SI 1.105")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 1.11 || st.PowerLimitW != 6 {
+		t.Errorf("SI 1.105 -> I=%v P=%d, want 1.11/6", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SI 0.005")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 0.01 || st.PowerLimitW != 0 {
+		t.Errorf("SI 0.005 -> I=%v P=%d, want 0.01/0", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SI 10.00")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 9.99 || st.PowerLimitW != 50 {
+		t.Errorf("SI 10.00 at U5 -> I=%v P=%d, want 9.99/50", st.CurrentLimitA, st.PowerLimitW)
+	}
+
+	// Coupling matrix sequence observed on hardware.
+	_, d = fakeDevice(t)
+	fakeSend(t, d, "SU 10")
+	fakeSend(t, d, "SI 5.00")
+	st = fakeStatus(t, d)
+	if st.VoltageLimitV != 10 || st.CurrentLimitA != 5 || st.PowerLimitW != 50 {
+		t.Errorf("U10 SI5 -> %+v", st)
+	}
+	fakeSend(t, d, "SP 10")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 1 || st.PowerLimitW != 10 {
+		t.Errorf("SP10 at U10 -> I=%v P=%d", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SU 5")
+	st = fakeStatus(t, d)
+	if st.VoltageLimitV != 5 || st.PowerLimitW != 5 {
+		t.Errorf("SU5 with I1 -> U=%d P=%d", st.VoltageLimitV, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SP 1")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 0.2 || st.PowerLimitW != 1 {
+		t.Errorf("SP1 at U5 -> I=%v P=%d", st.CurrentLimitA, st.PowerLimitW)
+	}
+
+	// SUM/SIM/SPM/SP boundaries.
+	_, d = fakeDevice(t)
+	fakeSend(t, d, "SIM")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 9.99 || st.PowerLimitW != 199 {
+		t.Errorf("SIM -> I=%v P=%d, want 9.99/199", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SPM")
+	st = fakeStatus(t, d)
+	if st.PowerLimitW != 199 || st.CurrentLimitA != 9.95 {
+		t.Errorf("SPM -> I=%v P=%d, want 9.95/199", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SP 200")
+	st = fakeStatus(t, d)
+	if st.PowerLimitW != 199 || st.CurrentLimitA != 9.95 {
+		t.Errorf("SP 200 -> I=%v P=%d, want 9.95/199", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SI 10.00")
+	st = fakeStatus(t, d)
+	if st.CurrentLimitA != 9.99 || st.PowerLimitW != 200 {
+		t.Errorf("SI 10.00 at U20 -> I=%v P=%d, want 9.99/200", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SUM")
+	st = fakeStatus(t, d)
+	if st.VoltageLimitV != 20 {
+		t.Errorf("SUM U=%d, want 20", st.VoltageLimitV)
+	}
+
+	// Increment commands (coarse/fine), offsets and queries.
+	_, d = fakeDevice(t)
+	fakeSend(t, d, "SV 5.00")
+	fakeSend(t, d, "SV+")
+	if st = fakeStatus(t, d); st.VoltageV != 6 {
+		t.Errorf("coarse SV+ V=%v, want 6", st.VoltageV)
+	}
+	fakeSend(t, d, "SV-")
+	fakeSend(t, d, "KF")
+	fakeSend(t, d, "SV+")
+	if st = fakeStatus(t, d); st.VoltageV != 5.01 {
+		t.Errorf("fine SV+ V=%v, want 5.01", st.VoltageV)
+	}
+	fakeSend(t, d, "SV-")
+	fakeSend(t, d, "KN")
+	fakeSend(t, d, "SU 10")
+	fakeSend(t, d, "SI 1.00")
+	fakeSend(t, d, "SI+")
+	if st = fakeStatus(t, d); st.CurrentLimitA != 1.10 || st.PowerLimitW != 11 {
+		t.Errorf("coarse SI+ I=%v P=%d, want 1.10/11", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SI-")
+	fakeSend(t, d, "KF")
+	fakeSend(t, d, "SI+")
+	if st = fakeStatus(t, d); st.CurrentLimitA != 1.01 {
+		t.Errorf("fine SI+ I=%v, want 1.01", st.CurrentLimitA)
+	}
+	fakeSend(t, d, "SI-")
+	fakeSend(t, d, "KN")
+	fakeSend(t, d, "SP 10")
+	fakeSend(t, d, "SP+")
+	if st = fakeStatus(t, d); st.PowerLimitW != 11 || st.CurrentLimitA != 1.10 {
+		t.Errorf("SP+ -> I=%v P=%d, want 1.10/11", st.CurrentLimitA, st.PowerLimitW)
+	}
+	fakeSend(t, d, "SP-")
+	if got := fakeQuery(t, d, "B"); got != "B100" {
+		t.Errorf("B = %q, want B100", got)
+	}
+	if got := fakeQuery(t, d, "D"); got != "D50" {
+		t.Errorf("D = %q, want D50", got)
+	}
+	if got := fakeQuery(t, d, "Q"); got != "Q0000000" {
+		t.Errorf("Q = %q, want Q0000000", got)
+	}
+	fakeSend(t, d, "SB+")
+	if got := fakeQuery(t, d, "B"); got != "B101" {
+		t.Errorf("SB+ -> B=%q, want B101", got)
+	}
+	fakeSend(t, d, "SB-")
+	fakeSend(t, d, "SD+")
+	if got := fakeQuery(t, d, "D"); got != "D51" {
+		t.Errorf("SD+ -> D=%q, want D51", got)
+	}
+	fakeSend(t, d, "SD-")
+	if got := fakeQuery(t, d, "B"); got != "B100" {
+		t.Errorf("B restored = %q", got)
+	}
+	if got := fakeQuery(t, d, "D"); got != "D50" {
+		t.Errorf("D restored = %q", got)
+	}
+	if got := fakeQuery(t, d, "P"); got != "P10" {
+		t.Errorf("P query = %q, want P10 (unpadded)", got)
+	}
 }

@@ -80,6 +80,11 @@ sending `L` to an unknown serial device can disturb it.
   true asserts it, false deasserts it (both call `SetDTR`); pseudo-terminal
   paths such as `/dev/pts/N` have no modem lines and skip the DTR ioctl.
 - `HWLAB_PSP_FAKE=1` adds a synthetic device (`fake-psp`) for demos/tests.
+  It models the hardware-observed protocol quirks (A-format CR CR LF, V
+  readback of the clamped setpoint while off, SU/SI/SP coupling, SI/SP
+  rounding/clamping including 9.99 A/199 W limits, SIM truncation, coarse/fine
+  increments, unpadded B/D, Q0000000, remote offset steps and CR/LF variants)
+  but still has no analogue load or discharge model.
 - Port I/O uses `plugins/uart`'s pure-Go `OpenPort` (no cgo).
 
 The PSP uses a custom RS-232 pinout (GTL-232A cable): pin 4 carries +12 V and
