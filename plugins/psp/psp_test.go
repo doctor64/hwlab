@@ -1614,3 +1614,210 @@ func TestOpenReplacementClosesOldBeforeReturning(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInvokeCanceledContextChecksBeforeOpenAndWrites(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	opened := 0
+	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			opened++
+			return &scriptedPort{reply: func(cmd string) string {
+				if cmd == "L" {
+					return good
+				}
+				return ""
+			}}, nil
+		},
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"})
+	if status.Code(err) != codes.Canceled {
+		t.Fatalf("canceled invoke err = %v, want Canceled", err)
+	}
+	if opened != 0 {
+		t.Errorf("opener called %d times for canceled invoke, want 0", opened)
+	}
+
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}}
+	p2 := pluginWithPort(sp)
+	if err := p2.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	sp.mu.Lock()
+	before := len(sp.writes)
+	sp.mu.Unlock()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	_, err = p2.Invoke(ctx2, &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"})
+	if status.Code(err) != codes.Canceled {
+		t.Errorf("canceled invoke on open device err = %v, want Canceled", err)
+	}
+	sp.mu.Lock()
+	after := len(sp.writes)
+	sp.mu.Unlock()
+	if after != before {
+		t.Errorf("canceled invoke wrote %d commands, want 0", after-before)
+	}
+	_ = p2.CloseDevice(context.Background(), "psu")
+}
+
+func TestInvokeDeadlineInterruptsSlowRead(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	var calls int
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd != "L" {
+			return ""
+		}
+		calls++
+		if calls == 1 {
+			return good
+		}
+		return "" // silent: simulate a stalled reply
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 2000.0}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("deadline invoke err = %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Errorf("deadline took %s, want ~120ms not full 2s timeout", d)
+	}
+	// The cancellation must not leave the device mutex/port wedged.
+	sp.mu.Lock()
+	calls = 0
+	sp.mu.Unlock()
+	if _, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"}); err != nil {
+		t.Errorf("status after deadline abort: %v", err)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+}
+
+func TestInvokeCancelInterruptsSlowRead(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	var calls int
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd != "L" {
+			return ""
+		}
+		calls++
+		if calls == 1 {
+			return good
+		}
+		return ""
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 2000.0}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"})
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if status.Code(err) != codes.Canceled {
+			t.Errorf("canceled slow read err = %v, want Canceled", err)
+		}
+		if d := time.Since(start); d > 800*time.Millisecond {
+			t.Errorf("cancel took %s, want prompt interruption", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled invoke did not return promptly")
+	}
+	sp.mu.Lock()
+	calls = 0
+	sp.mu.Unlock()
+	if _, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"}); err != nil {
+		t.Errorf("status after cancel abort: %v", err)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+}
+
+func TestTransientLeaseHonorsContextDeadline(t *testing.T) {
+	opened := 0
+	var sp *scriptedPort
+	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			opened++
+			sp = &scriptedPort{reply: func(string) string { return "" }}
+			return sp, nil
+		},
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("lease probe deadline err = %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Errorf("lease probe deadline took %s, want ~100ms not full 2s timeout", d)
+	}
+	if opened != 1 {
+		t.Errorf("opened = %d, want 1", opened)
+	}
+	if sp == nil {
+		t.Fatal("no port created")
+	}
+	sp.mu.Lock()
+	closes, closed := sp.closeCount, sp.closed
+	sp.mu.Unlock()
+	if closes != 1 || !closed {
+		t.Errorf("timed-out probe port closes=%d closed=%v, want 1/true", closes, closed)
+	}
+}
+
+func TestSetOutputHonorsContextCancelDuringSettle(t *testing.T) {
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	if err := p.OpenDevice(context.Background(), "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{
+		DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "set_output",
+		Args: mustStruct(t, map[string]any{"on": false}),
+	})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("set_output cancel err = %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 400*time.Millisecond {
+		t.Errorf("set_output cancel took %s, want prompt (~80ms)", d)
+	}
+	if _, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"}); err != nil {
+		t.Errorf("status after canceled set_output: %v", err)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+}
+
+func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
+	t.Helper()
+	s, err := structpb.NewStruct(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}

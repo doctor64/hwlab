@@ -2,6 +2,7 @@ package psp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -83,8 +84,19 @@ func isPtyPath(path string) bool {
 // openDevice connects and probes the line with L. A port that does not answer
 // with a parseable L reply is not a PSP (or the cable/DTR is wrong).
 func openDevice(open Opener, e Entry, opts options) (*device, error) {
+	return openDeviceContext(context.Background(), open, e, opts)
+}
+
+func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) (*device, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	port, err := open(e, opts.path, opts.baud)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = port.Close()
 		return nil, err
 	}
 	if !isPtyPath(opts.path) {
@@ -110,13 +122,23 @@ func openDevice(open Opener, e Entry, opts options) (*device, error) {
 	}
 	var probeErr error
 	for attempt := 0; attempt < probeAttempts; attempt++ {
-		if _, err := d.status(); err == nil {
+		if err := ctx.Err(); err != nil {
+			probeErr = err
+			break
+		}
+		if _, err := d.statusCtx(ctx); err == nil {
 			return d, nil
 		} else {
 			probeErr = err
 		}
+		if ctx.Err() != nil {
+			break
+		}
 		if attempt+1 < probeAttempts {
-			time.Sleep(probeRetryDelay)
+			if err := sleepContext(ctx, probeRetryDelay); err != nil {
+				probeErr = err
+				break
+			}
 		}
 	}
 	_ = port.Close()
@@ -125,36 +147,66 @@ func openDevice(open Opener, e Entry, opts options) (*device, error) {
 
 // status sends L and returns the decoded reply.
 func (d *device) status() (protocol.Status, error) {
+	return d.statusCtx(context.Background())
+}
+
+func (d *device) statusCtx(ctx context.Context) (protocol.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.statusLocked()
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
+	return d.statusLockedCtx(ctx)
 }
 
 // execute optionally sends a mutating command and then reads L. The device
 // acknowledges no set command, so the follow-up L is the only confirmation.
 func (d *device) execute(command string) (protocol.Status, error) {
+	return d.executeCtx(context.Background(), command)
+}
+
+func (d *device) executeCtx(ctx context.Context, command string) (protocol.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
 	if command != "" {
 		if err := d.writeLocked(command); err != nil {
 			return protocol.Status{}, err
 		}
 	}
-	return d.statusLocked()
+	return d.statusLockedCtx(ctx)
 }
 
 // setOutput sends KOE/KOD and verifies the output_on flag in the subsequent
 // L reply, retrying within outputVerifyTimeout. KOD also waits the observed
 // output-off settle before the first status query.
 func (d *device) setOutput(on bool) (protocol.Status, error) {
+	return d.setOutputCtx(context.Background(), on)
+}
+
+func (d *device) setOutputCtx(ctx context.Context, on bool) (protocol.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.setOutputLocked(on)
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
+	return d.setOutputLocked(ctx, on)
 }
 
 // setOutputLocked is setOutput with d.mu held; close uses it to verify the
 // output is off before releasing the port.
-func (d *device) setOutputLocked(on bool) (protocol.Status, error) {
+func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status, error) {
 	cmd := protocol.OutputOff()
 	target := "off"
 	if on {
@@ -163,6 +215,9 @@ func (d *device) setOutputLocked(on bool) (protocol.Status, error) {
 	}
 	var last protocol.Status
 	for attempt := 0; attempt < outputVerifyAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return protocol.Status{}, err
+		}
 		if attempt > 0 && on && last.CurrentA > residualCurrentThresholdA {
 			// After a KOD the flag turns off before the current readback
 			// clears (~0.009-0.011 A); KOE is ignored in that state, and a
@@ -170,8 +225,10 @@ func (d *device) setOutputLocked(on bool) (protocol.Status, error) {
 			if err := d.writeLocked(protocol.OutputOff()); err != nil {
 				return protocol.Status{}, err
 			}
-			time.Sleep(outputOffSettle)
-			st, err := d.statusLocked()
+			if err := sleepContext(ctx, outputOffSettle); err != nil {
+				return protocol.Status{}, err
+			}
+			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
 				return protocol.Status{}, fmt.Errorf("clear residual output-off state: %w", err)
 			}
@@ -183,11 +240,16 @@ func (d *device) setOutputLocked(on bool) (protocol.Status, error) {
 		if !on {
 			// The output-off relay/status changes ~0.3-0.4 s after KOD; an
 			// immediate L would return the stale output_on value.
-			time.Sleep(outputOffSettle)
+			if err := sleepContext(ctx, outputOffSettle); err != nil {
+				return protocol.Status{}, err
+			}
 		}
 		deadline := time.Now().Add(outputVerifyTimeout)
 		for {
-			st, err := d.statusLocked()
+			if err := ctx.Err(); err != nil {
+				return protocol.Status{}, err
+			}
+			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
 				return protocol.Status{}, fmt.Errorf("read status after output %s: %w", target, err)
 			}
@@ -212,14 +274,16 @@ func (d *device) setOutputLocked(on bool) (protocol.Status, error) {
 			if time.Now().After(deadline) {
 				break
 			}
-			time.Sleep(outputVerifyPoll)
+			if err := sleepContext(ctx, outputVerifyPoll); err != nil {
+				return protocol.Status{}, err
+			}
 		}
 	}
 	return last, fmt.Errorf("output did not switch %s after %d commands (status output_on=%v)", target, outputVerifyAttempts, last.OutputOn)
 }
 
-func (d *device) statusLocked() (protocol.Status, error) {
-	reply, err := d.queryLocked(protocol.CmdStatus())
+func (d *device) statusLockedCtx(ctx context.Context) (protocol.Status, error) {
+	reply, err := d.queryLockedCtx(ctx, protocol.CmdStatus())
 	if err != nil {
 		return protocol.Status{}, err
 	}
@@ -244,29 +308,68 @@ func (d *device) writeLocked(command string) error {
 // outstanding at a time; no retry is attempted after a timeout because a late
 // reply would desynchronise the next exchange.
 func (d *device) queryLocked(command string) (string, error) {
+	return d.queryLockedCtx(context.Background(), command)
+}
+
+func (d *device) queryLockedCtx(ctx context.Context, command string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if err := d.writeLocked(command); err != nil {
 		return "", err
 	}
 	deadline := time.Now().Add(d.timeout)
+	ctxDeadline := false
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+		ctxDeadline = true
+	}
 	var buf []byte
 	tmp := make([]byte, 64)
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if ctxDeadline {
+				return "", context.DeadlineExceeded
+			}
 			return "", fmt.Errorf("no reply within %s", d.timeout)
 		}
-		if err := d.port.SetReadTimeout(remaining); err != nil {
+		slice := remaining
+		if ctx.Done() != nil && slice > 50*time.Millisecond {
+			// Keep reads short enough that cancellation interrupts a
+			// blocked exchange promptly.
+			slice = 50 * time.Millisecond
+		}
+		if err := d.port.SetReadTimeout(slice); err != nil {
 			return "", fmt.Errorf("set read timeout: %w", err)
 		}
 		n, err := d.port.Read(tmp)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
 			if errors.Is(err, io.EOF) {
 				return "", io.ErrUnexpectedEOF
 			}
 			return "", fmt.Errorf("read reply: %w", err)
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if n == 0 {
 			if time.Now().After(deadline) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				if ctxDeadline {
+					return "", context.DeadlineExceeded
+				}
 				return "", fmt.Errorf("no reply within %s", d.timeout)
 			}
 			continue
@@ -282,6 +385,23 @@ func (d *device) queryLocked(command string) (string, error) {
 	}
 }
 
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // close sends KOD first only when the device was opened with off_on_close.
 // A plain transient invoke never sets that option, so an explicit set_output
 // survives the end of the call.
@@ -290,7 +410,7 @@ func (d *device) close() error {
 	defer d.mu.Unlock()
 	var offErr, closeErr error
 	if d.offOnClose {
-		if _, err := d.setOutputLocked(false); err != nil {
+		if _, err := d.setOutputLocked(context.Background(), false); err != nil {
 			offErr = fmt.Errorf("off_on_close: output off not confirmed (MAY STILL BE ON): %w", err)
 		}
 	}

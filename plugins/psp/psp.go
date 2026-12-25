@@ -311,11 +311,26 @@ func parseOptions(base options, cfg map[string]any) (options, error) {
 	return o, nil
 }
 
+// pluginError maps device context errors to gRPC Canceled/DeadlineExceeded and
+// other transport/verification failures to Unavailable.
+func pluginError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return status.Error(codes.Canceled, err.Error())
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	}
+	return status.Error(codes.Unavailable, err.Error())
+}
+
 // OpenDevice implements pluginsdk.Plugin.
-func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
+func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) error {
 	l := p.idLock(id)
 	l.Lock()
 	defer l.Unlock()
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
 	e, err := p.find(id)
 	if err != nil {
 		return err
@@ -324,9 +339,9 @@ func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) er
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	d, err := openDevice(p.open, e, opts)
+	d, err := openDeviceContext(ctx, p.open, e, opts)
 	if err != nil {
-		return status.Error(codes.Unavailable, err.Error())
+		return pluginError(err)
 	}
 	p.mu.Lock()
 	old := p.devs[id]
@@ -367,17 +382,20 @@ func (p *Plugin) device(id string) *device {
 // leaseLocked returns the open device or opens one for a single invoke, so
 // `hwlab invoke psp/psu ...` works without a prior experiment opening it.
 // The caller must hold the device id lock.
-func (p *Plugin) leaseLocked(id string) (*device, func(), error) {
+func (p *Plugin) leaseLocked(ctx context.Context, id string) (*device, func(), error) {
 	if d := p.device(id); d != nil {
 		return d, func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, status.FromContextError(err).Err()
 	}
 	e, err := p.find(id)
 	if err != nil {
 		return nil, nil, err
 	}
-	d, err := openDevice(p.open, e, defaultOptions(e))
+	d, err := openDeviceContext(ctx, p.open, e, defaultOptions(e))
 	if err != nil {
-		return nil, nil, status.Error(codes.Unavailable, err.Error())
+		return nil, nil, pluginError(err)
 	}
 	return d, func() { _ = d.close() }, nil
 }
@@ -388,7 +406,10 @@ func (p *Plugin) StartCapture(context.Context, pluginsdk.CaptureRequest, *plugin
 }
 
 // Invoke implements pluginsdk.Plugin.
-func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {
+func (p *Plugin) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if req.GetCapability() != pluginv1.CapPowerSource {
 		return nil, status.Errorf(codes.Unimplemented, "capability %q is not supported (only PowerSource)", req.GetCapability())
 	}
@@ -396,25 +417,23 @@ func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*plugin
 	if args == nil {
 		args = map[string]any{}
 	}
-	d, release, err := func() (*device, func(), error) {
-		l := p.idLock(req.GetDeviceId())
-		l.Lock()
-		d, release, err := p.leaseLocked(req.GetDeviceId())
-		if err != nil {
-			l.Unlock()
-			return nil, nil, err
-		}
-		return d, func() {
-			release()
-			l.Unlock()
-		}, nil
-	}()
+	l := p.idLock(req.GetDeviceId())
+	l.Lock()
+	if err := ctx.Err(); err != nil {
+		l.Unlock()
+		return nil, status.FromContextError(err).Err()
+	}
+	d, releaseDevice, err := p.leaseLocked(ctx, req.GetDeviceId())
 	if err != nil {
+		l.Unlock()
 		return nil, err
 	}
-	defer release()
+	defer func() {
+		releaseDevice()
+		l.Unlock()
+	}()
 
-	res, err := invokeMethod(d, req.GetMethod(), args)
+	res, err := invokeMethod(ctx, d, req.GetMethod(), args)
 	if err != nil {
 		return nil, err
 	}
@@ -425,15 +444,15 @@ func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*plugin
 	return &pluginv1.InvokeResponse{Result: s}, nil
 }
 
-func invokeMethod(d *device, method string, args map[string]any) (map[string]any, error) {
+func invokeMethod(ctx context.Context, d *device, method string, args map[string]any) (map[string]any, error) {
 	switch method {
 	case "status":
 		if err := onlyArgs(method, args); err != nil {
 			return nil, err
 		}
-		st, err := d.status()
+		st, err := d.statusCtx(ctx)
 		if err != nil {
-			return nil, status.Error(codes.Unavailable, err.Error())
+			return nil, pluginError(err)
 		}
 		return st.Map(), nil
 
@@ -448,7 +467,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidateVoltageMV(mv); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage: %v", err)
 		}
-		return apply(d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV })
+		return apply(ctx, d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV })
 
 	case "set_voltage_limit":
 		if err := onlyArgs(method, args, "v"); err != nil {
@@ -461,7 +480,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidateVoltageLimit(v); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage_limit: %v", err)
 		}
-		return apply(d, protocol.SetVoltageLimit(v), "v", v, "voltage_limit_v", func(st protocol.Status) any { return st.VoltageLimitV })
+		return apply(ctx, d, protocol.SetVoltageLimit(v), "v", v, "voltage_limit_v", func(st protocol.Status) any { return st.VoltageLimitV })
 
 	case "set_current_limit":
 		if err := onlyArgs(method, args, "ma"); err != nil {
@@ -474,7 +493,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidateCurrentMA(ma); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_current_limit: %v", err)
 		}
-		return apply(d, protocol.SetCurrentLimit(ma), "ma", ma, "current_limit_a", func(st protocol.Status) any { return st.CurrentLimitA })
+		return apply(ctx, d, protocol.SetCurrentLimit(ma), "ma", ma, "current_limit_a", func(st protocol.Status) any { return st.CurrentLimitA })
 
 	case "set_power_limit":
 		if err := onlyArgs(method, args, "w"); err != nil {
@@ -487,7 +506,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidatePowerW(w); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_power_limit: %v", err)
 		}
-		return apply(d, protocol.SetPowerLimit(w), "w", w, "power_limit_w", func(st protocol.Status) any { return st.PowerLimitW })
+		return apply(ctx, d, protocol.SetPowerLimit(w), "w", w, "power_limit_w", func(st protocol.Status) any { return st.PowerLimitW })
 
 	case "set_output":
 		if err := onlyArgs(method, args, "on"); err != nil {
@@ -497,9 +516,9 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if !ok {
 			return nil, status.Error(codes.InvalidArgument, "set_output: on must be a boolean")
 		}
-		st, err := d.setOutput(on)
+		st, err := d.setOutputCtx(ctx, on)
 		if err != nil {
-			return nil, status.Error(codes.Unavailable, err.Error())
+			return nil, pluginError(err)
 		}
 		return setterResult(st, "on", on, "output_on", st.OutputOn), nil
 
@@ -523,10 +542,10 @@ func onlyArgs(method string, args map[string]any, allowed ...string) error {
 	return nil
 }
 
-func apply(d *device, command, key string, value any, effectiveKey string, effective func(protocol.Status) any) (map[string]any, error) {
-	st, err := d.execute(command)
+func apply(ctx context.Context, d *device, command, key string, value any, effectiveKey string, effective func(protocol.Status) any) (map[string]any, error) {
+	st, err := d.executeCtx(ctx, command)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
+		return nil, pluginError(err)
 	}
 	return setterResult(st, key, value, effectiveKey, effective(st)), nil
 }

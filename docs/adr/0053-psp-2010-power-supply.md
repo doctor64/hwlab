@@ -119,6 +119,14 @@ strictly parseable `L` reply.
 
 ### Transport, remote mode and safety
 
+- `Invoke` and `OpenDevice` (including the probe in a transient invoke lease)
+  honor the call context: canceled calls report gRPC `Canceled`, earlier
+  context deadlines cap the command-response timeout and report
+  `DeadlineExceeded`, and serial reads are split into short slices while a
+  context can be canceled so a stalled reply stops promptly. Context
+  cancellation releases the device lock without desynchronising later calls.
+  `CloseDevice`/`off_on_close` keep a bounded background timeout so turning the
+  output off is not skipped just because the caller canceled.
 - One command/status exchange at a time per device; input flushed before each
   write; no retry after timeout (a late reply would desynchronise). Default
   timeout is 2 s because an `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
