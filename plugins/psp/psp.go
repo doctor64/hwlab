@@ -59,8 +59,9 @@ type Plugin struct {
 	list Lister
 	open Opener
 
-	mu   sync.Mutex
-	devs map[string]*device
+	mu    sync.Mutex
+	devs  map[string]*device
+	locks map[string]*sync.Mutex // per-device-id serialisation of Open/Close/Invoke
 }
 
 type options struct {
@@ -86,7 +87,23 @@ func New() *Plugin {
 
 // NewWith injects enumeration and port opening (tests).
 func NewWith(l Lister, o Opener) *Plugin {
-	return &Plugin{list: l, open: o, devs: map[string]*device{}}
+	return &Plugin{list: l, open: o, devs: map[string]*device{}, locks: map[string]*sync.Mutex{}}
+}
+
+// idLock returns the mutex serialising operations for one configured device
+// id, including transient invoke leases that open and close the port.
+func (p *Plugin) idLock(id string) *sync.Mutex {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.locks == nil {
+		p.locks = map[string]*sync.Mutex{}
+	}
+	l := p.locks[id]
+	if l == nil {
+		l = &sync.Mutex{}
+		p.locks[id] = l
+	}
+	return l
 }
 
 func defaultOpen(e Entry, path string, baud int) (Port, error) {
@@ -296,6 +313,9 @@ func parseOptions(base options, cfg map[string]any) (options, error) {
 
 // OpenDevice implements pluginsdk.Plugin.
 func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
+	l := p.idLock(id)
+	l.Lock()
+	defer l.Unlock()
 	e, err := p.find(id)
 	if err != nil {
 		return err
@@ -313,6 +333,8 @@ func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) er
 	p.devs[id] = d
 	p.mu.Unlock()
 	if old != nil {
+		// Still holding the per-id lock: close/off_on_close runs before any
+		// later Invoke/Close/Open on the new device can start.
 		_ = old.close()
 	}
 	return nil
@@ -320,6 +342,9 @@ func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) er
 
 // CloseDevice implements pluginsdk.Plugin.
 func (p *Plugin) CloseDevice(_ context.Context, id string) error {
+	l := p.idLock(id)
+	l.Lock()
+	defer l.Unlock()
 	p.mu.Lock()
 	d := p.devs[id]
 	delete(p.devs, id)
@@ -339,9 +364,10 @@ func (p *Plugin) device(id string) *device {
 	return p.devs[id]
 }
 
-// lease returns the open device or opens one for a single invoke, so
+// leaseLocked returns the open device or opens one for a single invoke, so
 // `hwlab invoke psp/psu ...` works without a prior experiment opening it.
-func (p *Plugin) lease(id string) (*device, func(), error) {
+// The caller must hold the device id lock.
+func (p *Plugin) leaseLocked(id string) (*device, func(), error) {
 	if d := p.device(id); d != nil {
 		return d, func() {}, nil
 	}
@@ -370,7 +396,19 @@ func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*plugin
 	if args == nil {
 		args = map[string]any{}
 	}
-	d, release, err := p.lease(req.GetDeviceId())
+	d, release, err := func() (*device, func(), error) {
+		l := p.idLock(req.GetDeviceId())
+		l.Lock()
+		d, release, err := p.leaseLocked(req.GetDeviceId())
+		if err != nil {
+			l.Unlock()
+			return nil, nil, err
+		}
+		return d, func() {
+			release()
+			l.Unlock()
+		}, nil
+	}()
 	if err != nil {
 		return nil, err
 	}

@@ -122,6 +122,12 @@ strictly parseable `L` reply.
 - One command/status exchange at a time per device; input flushed before each
   write; no retry after timeout (a late reply would desynchronise). Default
   timeout is 2 s because an `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
+- Operations for each configured device id are serialized across
+  `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
+  two concurrent invokes on an unopened device cannot open the same serial port
+  twice. Replacing an open device swaps the handle and closes the old device
+  (including its `off_on_close` KOD/verification) before the new `OpenDevice`
+  returns; later invokes cannot race the old handle's cleanup.
 - Any remote command puts the supply in remote mode and locks the front panel.
   Remote mode persists after the port closes and is only released by the
   front-panel `REM` key; the plugin cannot clear it and documents this.

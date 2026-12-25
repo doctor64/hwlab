@@ -1484,3 +1484,133 @@ func TestOpenDeviceDTRFalseWithDTRGatedFakeFailsProbe(t *testing.T) {
 		t.Error("fake DTR should have been deasserted")
 	}
 }
+
+type trackedPort struct {
+	*scriptedPort
+	once    sync.Once
+	onClose func()
+}
+
+func (t *trackedPort) Close() error {
+	err := t.scriptedPort.Close()
+	t.once.Do(t.onClose)
+	return err
+}
+
+func TestConcurrentTransientInvokesSerialize(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	var mu sync.Mutex
+	active, maxActive, opens := 0, 0, 0
+	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			mu.Lock()
+			active++
+			opens++
+			if active > maxActive {
+				maxActive = active
+			}
+			mu.Unlock()
+			time.Sleep(60 * time.Millisecond) // widen the race window
+			sp := &scriptedPort{reply: func(cmd string) string {
+				if cmd == "L" {
+					return good
+				}
+				return ""
+			}}
+			return &trackedPort{scriptedPort: sp, onClose: func() {
+				mu.Lock()
+				active--
+				mu.Unlock()
+			}}, nil
+		},
+	)
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{
+				DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status",
+			})
+			if err == nil && resp.GetResult() == nil {
+				err = errors.New("empty result")
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("transient invoke: %v", err)
+		}
+	}
+	mu.Lock()
+	gotActive, gotMax, gotOpens := active, maxActive, opens
+	mu.Unlock()
+	if gotMax != 1 {
+		t.Errorf("max concurrently open ports = %d, want 1", gotMax)
+	}
+	if gotOpens != 2 {
+		t.Errorf("transient opens = %d, want 2 (one per serialized invoke)", gotOpens)
+	}
+	if gotActive != 0 {
+		t.Errorf("active ports after invokes = %d, want 0", gotActive)
+	}
+}
+
+func TestOpenReplacementClosesOldBeforeReturning(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	var ports []*scriptedPort
+	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			sp := &scriptedPort{reply: func(cmd string) string {
+				if cmd == "L" {
+					return good
+				}
+				return ""
+			}}
+			ports = append(ports, sp)
+			return sp, nil
+		},
+	)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0, "off_on_close": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ports) != 2 {
+		t.Fatalf("ports opened = %d, want 2", len(ports))
+	}
+	old, newPort := ports[0], ports[1]
+	old.mu.Lock()
+	oldClosed := old.closed
+	oldWrites := append([]string(nil), old.writes...)
+	old.mu.Unlock()
+	if !oldClosed {
+		t.Error("old device was not closed before replacement OpenDevice returned")
+	}
+	if len(oldWrites) < 2 || oldWrites[len(oldWrites)-2] != "KOD" {
+		t.Errorf("old device writes = %v, want off_on_close KOD before close", oldWrites)
+	}
+	newPort.mu.Lock()
+	newWrites := append([]string(nil), newPort.writes...)
+	newPort.mu.Unlock()
+	if strings.Join(newWrites, "|") != "L" {
+		t.Errorf("new device writes = %v, want only probe L (old KOD must happen before use)", newWrites)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatal(err)
+	}
+}
