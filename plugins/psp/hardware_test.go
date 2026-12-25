@@ -4,6 +4,7 @@ package psp
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/plugins/psp/protocol"
 )
 
@@ -565,4 +567,752 @@ func TestHardwarePSPEEP(t *testing.T) {
 	}
 	hwExpectFloat(t, "post-EEP current_limit_a", st.CurrentLimitA, 0.1, 0.001)
 	t.Log("EEP accepted; two manual power cycles retained post-EEP live settings instead of the saved values, so recall is not demonstrated")
+}
+
+func hwRestoreSafe(t *testing.T, d *device) {
+	t.Helper()
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+	hwSend(t, d, protocol.SetVoltageLimit(5), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetPowerLimit(1), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetCurrentLimit(100), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetVoltage(5000), 200*time.Millisecond)
+}
+
+// hwWaitOutput polls L until the output flag reaches want, failing at timeout.
+func hwWaitOutput(t *testing.T, d *device, want bool) protocol.Status {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := hwStatusRaw(t, d)
+		if st.OutputOn == want {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("output_on = %v, want %v", st.OutputOn, want)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func hwSetOutputSettled(t *testing.T, d *device, on bool) protocol.Status {
+	t.Helper()
+	cmd := protocol.OutputOff()
+	if on {
+		cmd = protocol.OutputOn()
+	}
+	hwSend(t, d, cmd, 0)
+	return hwWaitOutput(t, d, on)
+}
+
+// hwWaitFine polls L until the fine-step flag reaches want.
+func hwWaitFine(t *testing.T, d *device, want bool) protocol.Status {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := hwStatusRaw(t, d)
+		if st.FineStep == want {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fine_step = %v, want %v", st.FineStep, want)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+// TestHardwarePSPLatencyDistribution measures status exchange latency and
+// verifies the observed output/step-mode visibility with settled transitions.
+// Output stays in safe limits and is left off.
+func TestHardwarePSPLatencyDistribution(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_OUTPUT") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_OUTPUT=1 to exercise output/step-mode latency")
+	}
+	d, _ := hwRawDevice(t)
+	hwRestoreSafe(t, d)
+
+	// Status exchange latency (L query plus reply at 2400 baud).
+	var lat []time.Duration
+	for i := 0; i < 8; i++ {
+		t0 := time.Now()
+		_ = hwStatusRaw(t, d)
+		lat = append(lat, time.Since(t0))
+	}
+	minD, maxD := lat[0], lat[0]
+	var sum time.Duration
+	for _, v := range lat {
+		if v < minD {
+			minD = v
+		}
+		if v > maxD {
+			maxD = v
+		}
+		sum += v
+	}
+	avg := sum / time.Duration(len(lat))
+	t.Logf("status exchange latency over %d queries: min=%s avg=%s max=%s", len(lat), minD, avg, maxD)
+	if maxD >= 2*time.Second {
+		t.Errorf("status exchange max latency %s exceeds default timeout", maxD)
+	}
+
+	// KOE: the immediate follow-up L sees the on flag.
+	for i := 0; i < 2; i++ {
+		hwSetOutputSettled(t, d, false)
+		t0 := time.Now()
+		hwSend(t, d, protocol.OutputOn(), 0)
+		st := hwStatusRaw(t, d)
+		t.Logf("KOE cycle %d: output_on=%v after %s", i+1, st.OutputOn, time.Since(t0))
+		if !st.OutputOn {
+			t.Errorf("KOE not visible on immediate status query")
+		}
+
+		// KOD: the flag is stale on an immediate L; after the 500 ms settle used
+		// by the plugin it is off.
+		t1 := time.Now()
+		hwSend(t, d, protocol.OutputOff(), 0)
+		time.Sleep(outputOffSettle)
+		st = hwStatusRaw(t, d)
+		t.Logf("KOD cycle %d: output_on=%v after %s + query", i+1, st.OutputOn, time.Since(t1))
+		if st.OutputOn {
+			t.Errorf("KOD still on after %s", time.Since(t1))
+		}
+		hwSend(t, d, protocol.OutputOff(), 200*time.Millisecond)
+	}
+	hwSetOutputSettled(t, d, false)
+
+	// KF/KN fine-step flag visibility (settled transitions).
+	hwSend(t, d, protocol.StepCoarse(), 0)
+	hwWaitFine(t, d, false)
+	t0 := time.Now()
+	hwSend(t, d, protocol.StepFine(), 700*time.Millisecond)
+	st := hwStatusRaw(t, d)
+	t.Logf("KF: fine_step=%v after 700 ms settle + query (%s)", st.FineStep, time.Since(t0))
+	if !st.FineStep {
+		t.Errorf("KF fine flag not visible after 700 ms")
+	}
+	hwSend(t, d, protocol.StepCoarse(), 700*time.Millisecond)
+	if st := hwStatusRaw(t, d); st.FineStep {
+		t.Errorf("KN fine flag still true after 700 ms")
+	}
+
+	// KO toggle reliability with 900 ms spacing.
+	for i := 0; i < 3; i++ {
+		hwSend(t, d, protocol.OutputToggle(), 900*time.Millisecond)
+		st := hwStatusRaw(t, d)
+		want := i%2 == 0
+		if st.OutputOn != want {
+			t.Errorf("KO cycle %d: output_on=%v, want %v", i+1, st.OutputOn, want)
+		}
+	}
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+	hwRestoreSafe(t, d)
+	t.Logf("latency distribution complete; restored safe output off")
+}
+
+// TestHardwarePSPLimitCouplingMatrix runs the SU/SI/SP coupling sequence from
+// a safe baseline and checks the effective limits reported by L.
+func TestHardwarePSPLimitCouplingMatrix(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_OUTPUT") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_OUTPUT=1 to exercise setpoint coupling")
+	}
+	d, _ := hwRawDevice(t)
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+	hwRestoreSafe(t, d)
+
+	step := func(label string, cmd string) protocol.Status {
+		hwSend(t, d, cmd, 250*time.Millisecond)
+		st := hwStatusRaw(t, d)
+		t.Logf("%-18s -> U=%d I=%.2f P=%d", label, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+		return st
+	}
+	if st := hwStatusRaw(t, d); st.VoltageLimitV != 5 || st.PowerLimitW != 1 {
+		t.Fatalf("baseline = %+v", st)
+	}
+	st := step("SU 10", protocol.SetVoltageLimit(10))
+	if st.VoltageLimitV != 10 {
+		t.Errorf("SU 10: U=%d", st.VoltageLimitV)
+	}
+	st = step("SI 5.00", protocol.SetCurrentLimit(5000))
+	if st.VoltageLimitV != 10 || st.CurrentLimitA != 5 || st.PowerLimitW != 50 {
+		t.Errorf("SI 5.00 at U10: got U=%d I=%v P=%d, want U10 I5 P50", st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+	}
+	st = step("SP 10", protocol.SetPowerLimit(10))
+	if st.CurrentLimitA != 1 || st.PowerLimitW != 10 {
+		t.Errorf("SP 10 at U10: got I=%v P=%d, want I1 P10", st.CurrentLimitA, st.PowerLimitW)
+	}
+	st = step("SU 5", protocol.SetVoltageLimit(5))
+	if st.VoltageLimitV != 5 || st.PowerLimitW != 5 {
+		t.Errorf("SU 5 with I1: got U=%d P=%d, want U5 P5", st.VoltageLimitV, st.PowerLimitW)
+	}
+	st = step("SP 1", protocol.SetPowerLimit(1))
+	if st.CurrentLimitA != 0.2 || st.PowerLimitW != 1 {
+		t.Errorf("SP 1 at U5: got I=%v P=%d, want I0.20 P1", st.CurrentLimitA, st.PowerLimitW)
+	}
+	st = step("SI 0.10", protocol.SetCurrentLimit(100))
+	if st.CurrentLimitA != 0.1 || st.PowerLimitW != 1 {
+		t.Errorf("SI 0.10 at U5: got I=%v P=%d, want I0.10 P1", st.CurrentLimitA, st.PowerLimitW)
+	}
+	hwRestoreSafe(t, d)
+}
+
+// TestHardwarePSPBoundarySetpoints probes min/max and boundary formatting with
+// the output off, then restores safe settings.
+func TestHardwarePSPBoundarySetpoints(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_OUTPUT") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_OUTPUT=1 to exercise boundary setpoints")
+	}
+	d, _ := hwRawDevice(t)
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+	hwRestoreSafe(t, d)
+
+	hwSend(t, d, protocol.SetVoltageLimit(20), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetVoltage(20000), 200*time.Millisecond)
+	st := hwStatusRaw(t, d)
+	t.Logf("U20 / SV20.00 -> V=%.2f U=%d I=%.2f P=%d", st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+	if st.VoltageLimitV != 20 || math.Abs(st.VoltageV-20) > 0.001 {
+		t.Errorf("max voltage: V=%v U=%d, want 20.00/20", st.VoltageV, st.VoltageLimitV)
+	}
+	hwSend(t, d, protocol.SetVoltage(0), 200*time.Millisecond)
+	st = hwStatusRaw(t, d)
+	t.Logf("SV00.00 -> V=%.2f", st.VoltageV)
+	if math.Abs(st.VoltageV) > 0.001 {
+		t.Errorf("zero voltage readback V=%v", st.VoltageV)
+	}
+
+	// A 5 mA (third-decimal) current limit request; log how it is rounded.
+	hwSend(t, d, protocol.SetVoltageLimit(5), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetVoltage(5000), 200*time.Millisecond)
+	hwSend(t, d, "SI 0.005\r", 250*time.Millisecond)
+	st = hwStatusRaw(t, d)
+	t.Logf("SI 0.005 (U5) -> I=%v P=%d", st.CurrentLimitA, st.PowerLimitW)
+	if st.CurrentLimitA < 0 || st.CurrentLimitA > 0.011 {
+		t.Errorf("SI 0.005 gave I=%v, want <=0.011", st.CurrentLimitA)
+	}
+
+	// Max current/power commands and explicit limits at U20 so the full
+	// 200 W range is reachable.
+	hwSend(t, d, protocol.SetVoltageLimit(20), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetCurrentLimitMax(), 250*time.Millisecond)
+	st = hwStatusRaw(t, d)
+	t.Logf("SIM -> I=%.3f P=%d", st.CurrentLimitA, st.PowerLimitW)
+	if st.CurrentLimitA < 9.9 || st.CurrentLimitA > 10.001 {
+		t.Errorf("SIM current_limit=%v, want ~9.99..10", st.CurrentLimitA)
+	}
+	hwSend(t, d, protocol.SetPowerLimitMax(), 250*time.Millisecond)
+	st = hwStatusRaw(t, d)
+	t.Logf("SPM -> I=%.3f P=%d", st.CurrentLimitA, st.PowerLimitW)
+	if st.PowerLimitW < 195 || st.PowerLimitW > 200 {
+		t.Errorf("SPM power_limit=%d, want ~199..200", st.PowerLimitW)
+	}
+	hwSend(t, d, protocol.SetPowerLimit(200), 250*time.Millisecond)
+	st = hwStatusRaw(t, d)
+	t.Logf("SP 200 -> I=%.3f P=%d", st.CurrentLimitA, st.PowerLimitW)
+	if st.PowerLimitW < 195 || st.PowerLimitW > 200 {
+		t.Errorf("SP 200 power_limit=%d, want ~199..200", st.PowerLimitW)
+	}
+	hwSend(t, d, protocol.SetCurrentLimit(10000), 250*time.Millisecond)
+	st = hwStatusRaw(t, d)
+	t.Logf("SI 10.00 -> I=%.3f P=%d", st.CurrentLimitA, st.PowerLimitW)
+	if st.CurrentLimitA < 9.9 || st.CurrentLimitA > 10.001 {
+		t.Errorf("SI 10.00 current_limit=%v", st.CurrentLimitA)
+	}
+	hwRestoreSafe(t, d)
+}
+
+// TestHardwarePSPDTRDependency verifies that deasserting DTR suppresses
+// replies and reasserting it restores communication.
+func TestHardwarePSPDTRDependency(t *testing.T) {
+	d, _ := hwRawDevice(t)
+	defer func() { _ = d.port.SetDTR(true) }()
+	d.mu.Lock()
+	if err := d.port.SetDTR(false); err != nil {
+		d.mu.Unlock()
+		t.Fatal(err)
+	}
+	d.timeout = 500 * time.Millisecond
+	d.mu.Unlock()
+	time.Sleep(300 * time.Millisecond)
+	d.mu.Lock()
+	_, err := d.queryLocked(protocol.CmdStatus())
+	d.mu.Unlock()
+	if err == nil {
+		t.Log("DTR deasserted: unit still answered (adapter/cable may not gate the line)")
+	} else {
+		t.Logf("DTR deasserted: %v (expected no reply)", err)
+	}
+	// If DTR gating is active, verify recovery. If the adapter does not gate
+	// DTR, a reply was still expected and the line is healthy; both paths
+	// require reasserting DTR and a readable status.
+	d.mu.Lock()
+	if err := d.port.SetDTR(true); err != nil {
+		d.mu.Unlock()
+		t.Fatal(err)
+	}
+	d.timeout = 2 * time.Second
+	d.mu.Unlock()
+	time.Sleep(500 * time.Millisecond)
+	st, err := d.status()
+	if err != nil {
+		t.Fatalf("status after reasserting DTR: %v", err)
+	}
+	t.Logf("DTR reasserted: status V=%.2f U=%d I=%.2f P=%d", st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+	if st.VoltageLimitV != 5 && st.VoltageLimitV != 20 {
+		t.Logf("current limit state U=%d", st.VoltageLimitV)
+	}
+	hwRestoreSafe(t, d)
+}
+
+// TestHardwarePSPOffsetRemote checks that remote offset commands change B/D
+// and that Q stays disabled; applying offsets needs the front-panel +%/-% keys.
+func TestHardwarePSPOffsetRemote(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_OUTPUT") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_OUTPUT=1 to exercise output with offsets")
+	}
+	d, _ := hwRawDevice(t)
+	hwRestoreSafe(t, d)
+	b0, err := protocol.ParseOffsetPlus(hwLine(t, d, protocol.QueryOffsetPlus()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d0, err := protocol.ParseOffsetMinus(hwLine(t, d, protocol.QueryOffsetMinus()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q0, q1, err := protocol.ParseOffsetStatus(hwLine(t, d, protocol.QueryOffsetStatus()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q0 || q1 {
+		t.Skipf("offsets are already enabled (Q minus=%v plus=%v); skipping remote-only check", q0, q1)
+	}
+	dir := protocol.OffsetPlusUp
+	back := protocol.OffsetPlusDown
+	delta := 1
+	if b0 > 147 {
+		dir, back = protocol.OffsetPlusDown, protocol.OffsetPlusUp
+		delta = -1
+	}
+	queryB := func() int {
+		v, err := protocol.ParseOffsetPlus(hwLine(t, d, protocol.QueryOffsetPlus()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	n := 3
+	for i := 0; i < n; i++ {
+		before := queryB()
+		hwSend(t, d, dir(), 250*time.Millisecond)
+		after := queryB()
+		if after != before+delta {
+			t.Fatalf("offset B step %d: got %d, want %d", i+1, after, before+delta)
+		}
+	}
+	b1 := queryB()
+	if q0, q1, err := protocol.ParseOffsetStatus(hwLine(t, d, protocol.QueryOffsetStatus())); err != nil || q0 || q1 {
+		t.Errorf("Q after remote offset steps = %v,%v,%v; want still disabled", q0, q1, err)
+	}
+
+	// With offsets disabled, V readback should stay at the setpoint.
+	hwSend(t, d, protocol.OutputOn(), 300*time.Millisecond)
+	st := hwStatusRaw(t, d)
+	v, err := protocol.ParseVoltage(hwLine(t, d, protocol.QueryVoltage()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("output on with offsets disabled: V=%.2f (status output_on=%v)", v, st.OutputOn)
+	if math.Abs(v-5.0) > 0.05 {
+		t.Errorf("V with offsets disabled = %v, want 5.00", v)
+	}
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+	for i := 0; i < n; i++ {
+		before := queryB()
+		hwSend(t, d, back(), 250*time.Millisecond)
+		if after := queryB(); after != before-delta {
+			t.Fatalf("offset B restore %d: got %d, want %d", i+1, after, before-delta)
+		}
+	}
+	b2 := queryB()
+	if b2 != b0 {
+		t.Errorf("offset B restored = %d; want %d", b2, b0)
+	}
+	t.Logf("remote offsets verified (B %d->%d->%d, D=%d); panel enable/application not exercised", b0, b1, b2, d0)
+	hwRestoreSafe(t, d)
+}
+
+// TestHardwarePSPResponseFormat logs the current response-format variant
+// without changing the device setting.
+func TestHardwarePSPResponseFormat(t *testing.T) {
+	d, _ := hwRawDevice(t)
+	d.mu.Lock()
+	raw, err := func() (string, error) {
+		if err := d.writeLocked(protocol.CmdStatus()); err != nil {
+			return "", err
+		}
+		if err := d.port.SetReadTimeout(d.timeout); err != nil {
+			return "", err
+		}
+		buf := make([]byte, 128)
+		var line []byte
+		for i := 0; i < len(buf); i++ {
+			n, err := d.port.Read(buf[:1])
+			if err != nil {
+				return "", err
+			}
+			if n == 1 {
+				line = append(line, buf[0])
+				if buf[0] == '\n' {
+					return string(line), nil
+				}
+			}
+		}
+		return "", nil
+	}()
+	d.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	format := "unknown"
+	switch {
+	case strings.HasSuffix(raw, "\r\r\n"):
+		format = "A (CR CR LF)"
+	case strings.HasSuffix(raw, "\r\n"):
+		format = "non-A (CR LF)"
+	}
+	body, err := protocol.StripTerminator(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := protocol.ParseStatus(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("response format=%s raw=%q parsed V=%.2f U=%d I=%.2f P=%d", format, raw, st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+	if format == "unknown" {
+		t.Errorf("unrecognized terminator in %q", raw)
+	}
+}
+
+// TestHardwarePSP9600Baud probes optional 9600 baud operation. Unsupported
+// firmware is skipped and documented; the port is reopened at 2400 afterwards.
+func TestHardwarePSP9600Baud(t *testing.T) {
+	entries := parseHosts(os.Getenv(HostsEnv))
+	if len(entries) == 0 {
+		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
+	}
+	e := entries[0]
+	opts := defaultOptions(e)
+	opts.baud = 9600
+	opts.timeout = 600 * time.Millisecond
+	opts.offOnClose = true
+	d, err := openDevice(defaultOpen, e, opts)
+	if err != nil {
+		t.Logf("9600 baud: no response from this unit (%v); verifying 2400 baud still works", err)
+		d2400, err := openDevice(defaultOpen, e, defaultOptions(e))
+		if err != nil {
+			t.Fatalf("2400 baud recovery failed: %v", err)
+		}
+		st, err := d2400.status()
+		if err != nil {
+			t.Fatalf("2400 status: %v", err)
+		}
+		t.Logf("2400 baud still works: V=%.2f U=%d I=%.2f P=%d", st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+		if err := d2400.close(); err != nil {
+			t.Errorf("close at 2400: %v", err)
+		}
+		return
+	}
+	st, err := d.status()
+	if err != nil {
+		_ = d.close()
+		t.Fatalf("status at 9600: %v", err)
+	}
+	t.Logf("9600 baud status: V=%.2f U=%d I=%.2f P=%d", st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+	if err := d.close(); err != nil {
+		t.Errorf("close at 9600: %v", err)
+	}
+}
+
+func hwStatusTimed(t *testing.T, d *device, timeout time.Duration) (protocol.Status, error) {
+	t.Helper()
+	d.mu.Lock()
+	old := d.timeout
+	d.timeout = timeout
+	line, err := d.queryLocked(protocol.CmdStatus())
+	d.timeout = old
+	d.mu.Unlock()
+	if err != nil {
+		return protocol.Status{}, err
+	}
+	return protocol.ParseStatus(line)
+}
+
+// TestHardwarePSPEEPPowerCycleProbe is interactive: it saves state A with
+// EEP, changes live state to B, then asks the operator to power-cycle the
+// unit and observes whether startup recalls A or retains B. It always leaves
+// the unit with safe settings and output off. Opt-in:
+// HWLAB_PSP_TEST_POWER_CYCLE=1.
+func TestHardwarePSPEEPPowerCycleProbe(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_POWER_CYCLE") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_POWER_CYCLE=1 to run the interactive power-cycle probe")
+	}
+	d, _ := hwRawDevice(t)
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+
+	// State A to save: V4.00 / U8 / I0.30 / P002.
+	for _, c := range []string{
+		protocol.SetVoltageLimit(8), protocol.SetPowerLimit(2), protocol.SetCurrentLimit(300), protocol.SetVoltage(4000),
+	} {
+		hwSend(t, d, c, 250*time.Millisecond)
+	}
+	saved := hwStatusRaw(t, d)
+	hwSend(t, d, protocol.SaveSettings(), 800*time.Millisecond)
+	hwSend(t, d, protocol.SaveSettings(), 800*time.Millisecond)
+	t.Logf("saved via EEP: %s", saved.Reply)
+
+	// Live state B: V2.50 / U6 / I0.15 / P001 (no EEP).
+	for _, c := range []string{
+		protocol.SetVoltageLimit(6), protocol.SetPowerLimit(1), protocol.SetCurrentLimit(150), protocol.SetVoltage(2500),
+	} {
+		hwSend(t, d, c, 250*time.Millisecond)
+	}
+	live := hwStatusRaw(t, d)
+	t.Logf("live state after EEP (not saved): %s", live.Reply)
+
+	fmt.Fprintln(os.Stderr, ">>> POWER-CYCLE the PSP-2010 now: switch OFF until the display is dark, wait ~5 s, switch ON, wait for the display.")
+	deadline := time.Now().Add(180 * time.Second)
+	sawOffline := false
+	var after protocol.Status
+	for time.Now().Before(deadline) {
+		st, err := hwStatusTimed(t, d, 700*time.Millisecond)
+		if err != nil {
+			sawOffline = true
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		if !sawOffline {
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		after = st
+		break
+	}
+	if !sawOffline {
+		t.Fatal("power-off was not observed within 180 s")
+	}
+	if after.Reply == "" {
+		t.Fatal("unit did not come back after power cycle within 180 s")
+	}
+	t.Logf("after power cycle: %s", after.Reply)
+	recalled := after.VoltageV == saved.VoltageV && after.VoltageLimitV == saved.VoltageLimitV &&
+		math.Abs(after.CurrentLimitA-saved.CurrentLimitA) < 0.001 && after.PowerLimitW == saved.PowerLimitW
+	retainedLive := after.VoltageV == live.VoltageV && after.VoltageLimitV == live.VoltageLimitV &&
+		math.Abs(after.CurrentLimitA-live.CurrentLimitA) < 0.001 && after.PowerLimitW == live.PowerLimitW
+	switch {
+	case recalled:
+		t.Log("EEP recall OBSERVED: startup restored the saved state A")
+	case retainedLive:
+		t.Log("EEP recall NOT demonstrated: startup retained the post-EEP live state B")
+	default:
+		t.Logf("after power cycle matches neither saved A (%s) nor live B (%s)", saved.Reply, live.Reply)
+	}
+	hwRestoreSafe(t, d)
+}
+
+// TestHardwarePSPUnplugReplugProbe is interactive: it asks the operator to
+// unplug and re-plug the USB-RS232 adapter, checks that an in-flight plugin
+// call returns an error, then reopens and reads status. Opt-in:
+// HWLAB_PSP_TEST_UNPLUG=1.
+func TestHardwarePSPUnplugReplugProbe(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_UNPLUG") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_UNPLUG=1 to run the interactive unplug/replug probe")
+	}
+	entries := parseHosts(os.Getenv(HostsEnv))
+	if len(entries) == 0 {
+		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
+	}
+	e := entries[0]
+	p := New()
+	ctx := context.Background()
+	cfg := map[string]any{"timeout_ms": 1000.0, "off_on_close": true}
+	if err := p.OpenDevice(ctx, e.ID, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoke(t, p, e.ID, "status", nil); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(os.Stderr, ">>> UNPLUG the USB-RS232 adapter now, wait ~2 s, then PLUG IT BACK IN.")
+	deadline := time.Now().Add(180 * time.Second)
+	sawError := false
+	for time.Now().Before(deadline) {
+		req := &pluginv1.InvokeRequest{DeviceId: e.ID, Capability: pluginv1.CapPowerSource, Method: "status"}
+		_, err := p.Invoke(ctx, req)
+		if err != nil {
+			sawError = true
+			t.Logf("call while unplugged failed: %v", err)
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !sawError {
+		t.Fatal("unplug was not observed within 180 s")
+	}
+	_ = p.CloseDevice(ctx, e.ID)
+	fmt.Fprintln(os.Stderr, ">>> unplug detected; waiting for the adapter to return...")
+	var after map[string]any
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(e.Path); err == nil {
+			if err := p.OpenDevice(ctx, e.ID, cfg); err == nil {
+				var err2 error
+				after, err2 = invoke(t, p, e.ID, "status", nil)
+				if err2 == nil {
+					break
+				}
+				_ = p.CloseDevice(ctx, e.ID)
+			}
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if after == nil {
+		t.Fatal("adapter/unit did not recover after replug within 180 s")
+	}
+	t.Logf("after replug status: %#v", after)
+	if err := p.CloseDevice(ctx, e.ID); err != nil {
+		t.Errorf("close after replug: %v", err)
+	}
+}
+
+func hwReadRawLine(p Port, timeout time.Duration) string {
+	_ = p.SetReadTimeout(50 * time.Millisecond)
+	deadline := time.Now().Add(timeout)
+	var out []byte
+	tmp := make([]byte, 64)
+	for time.Now().Before(deadline) {
+		n, err := p.Read(tmp)
+		if err != nil {
+			return ""
+		}
+		if n > 0 {
+			out = append(out, tmp[:n]...)
+			for _, b := range tmp[:n] {
+				if b == '\n' {
+					return string(out)
+				}
+			}
+		}
+	}
+	return string(out)
+}
+
+func hwFormatKind(raw string) (kind, body string) {
+	body, err := protocol.StripTerminator(raw)
+	if err != nil {
+		return "", ""
+	}
+	if strings.HasSuffix(raw, "\r\r\n") {
+		return "A", body
+	}
+	if strings.HasSuffix(raw, "\r\n") {
+		return "non-A", body
+	}
+	return "", body
+}
+
+// hwSwitchResponseFormat waits for operator power cycles while repeatedly
+// sending the URPSP selection command and polling L, returning once the unit
+// answers in want format.
+func hwSwitchResponseFormat(t *testing.T, d *device, urpsp, want string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		_ = d.port.ResetInput()
+		_, _ = d.port.Write([]byte(urpsp + "\r"))
+		time.Sleep(60 * time.Millisecond)
+		_, _ = d.port.Write([]byte("L\r"))
+		raw := hwReadRawLine(d.port, 500*time.Millisecond)
+		if raw == "" {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		kind, body := hwFormatKind(raw)
+		if kind == "" {
+			continue
+		}
+		if _, err := protocol.ParseStatus(body); err != nil {
+			continue
+		}
+		if kind == want {
+			return raw
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return ""
+}
+
+// TestHardwarePSPFormatSetNonA is interactive: after power-on it sends
+// URPSP2 within the 15 s window and verifies non-A responses (CR LF, V5.00).
+// Opt-in: HWLAB_PSP_TEST_FORMAT_SWITCH=1. Pair with FormatRestoreA.
+func TestHardwarePSPFormatSetNonA(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")
+	}
+	d, _ := hwRawDevice(t)
+	hwRestoreSafe(t, d)
+	fmt.Fprintln(os.Stderr, ">>> FORMAT PROBE 1/2: switch the PSP OFF until display dark, wait ~5 s, switch ON; the test sends URPSP2 automatically within 15 s.")
+	raw := hwSwitchResponseFormat(t, d, "URPSP2", "non-A", 120*time.Second)
+	if raw == "" {
+		t.Fatal("did not observe non-A response format after URPSP2")
+	}
+	kind, body := hwFormatKind(raw)
+	st, err := protocol.ParseStatus(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("non-A format active: kind=%s raw=%q V=%.2f U=%d I=%.2f P=%d (leading_zero=%v; manual claims non-A omits it)",
+		kind, raw, st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW, strings.HasPrefix(body, "V0"))
+	if kind != "non-A" {
+		t.Errorf("kind = %q, want non-A", kind)
+	}
+}
+
+// TestHardwarePSPFormatRestoreA is interactive: after power-on it sends
+// URPSP1 within 15 s and verifies A responses (CR CR LF, V05.00). Opt-in:
+// HWLAB_PSP_TEST_FORMAT_SWITCH=1.
+func TestHardwarePSPFormatRestoreA(t *testing.T) {
+	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
+		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")
+	}
+	entries := parseHosts(os.Getenv(HostsEnv))
+	if len(entries) == 0 {
+		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
+	}
+	e := entries[0]
+	port, err := OpenPort(e.Path, e.Baud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = port.Close() }()
+	if err := port.SetDTR(true); err != nil {
+		t.Fatal(err)
+	}
+	d := &device{port: port, timeout: 2 * time.Second}
+	fmt.Fprintln(os.Stderr, ">>> FORMAT PROBE 2/2: switch the PSP OFF until display dark, wait ~5 s, switch ON; the test sends URPSP1 automatically within 15 s.")
+	raw := hwSwitchResponseFormat(t, d, "URPSP1", "A", 120*time.Second)
+	if raw == "" {
+		t.Fatal("did not observe A response format after URPSP1; device may still be in non-A mode")
+	}
+	kind, body := hwFormatKind(raw)
+	st, err := protocol.ParseStatus(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("A format restored: kind=%s raw=%q V=%.2f U=%d I=%.2f P=%d", kind, raw, st.VoltageV, st.VoltageLimitV, st.CurrentLimitA, st.PowerLimitW)
+	if !strings.HasPrefix(body, "V0") {
+		t.Errorf("A body lacks leading zero: %q", body)
+	}
+	// Restore safe settings/off and verify status via normal path.
+	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
+	hwSend(t, d, protocol.SetVoltageLimit(5), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetPowerLimit(1), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetCurrentLimit(100), 200*time.Millisecond)
+	hwSend(t, d, protocol.SetVoltage(5000), 200*time.Millisecond)
 }

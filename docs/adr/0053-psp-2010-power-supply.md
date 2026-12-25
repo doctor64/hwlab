@@ -89,9 +89,10 @@ checks. The plugin probes by sending `L\r` and requires a strictly parseable
 - Responses end in `CR LF`, or `CR CR LF` when the unit is configured with the
   "A" format (`URPSP1`/`URPSP2` within 15 s of power-on). The plugin accepts
   both and never sends `URPSP*` (that would alter persistent settings).
-- In the A format a sub-10 V readback gains a leading zero (`V05.00` vs
-  `V5.00`). The parser is tolerant: leading zeros and variable integer widths
-  are accepted rather than fixed-column slicing.
+- The A format uses `CR CR LF`; non-A uses `CR LF`. The manual also claims a
+  sub-10 V readback gains a leading zero only in A format, but hardware
+  returned `V05.00` in both A and non-A, so the parser always accepts leading
+  zeros and variable integer widths rather than using that as a format probe.
 - I query documents two decimals but its example is `I1.500` (three); the
   `L` example shows `I5.00`. Both 2- and 3-decimal current limits parse.
 - Manual errata: `SD-` syntax shows `SB-` / hex `53 42 2D 0D`; the codec uses
@@ -154,14 +155,34 @@ verified status, setpoints, voltage/current/power limits, KOE/KOD with settle
 delay, `off_on_close`, coupling, A-format `CR CR LF`/leading-zero replies,
 `SUM`/`SIM`/`SPM`, `SB±`/`SD±` offsets with `B`/`D`/`Q` queries, `KF`/`KN`,
 `SV±`/`SU±`/`SI±`/`SP±` coarse/fine increments, `KO` with command spacing, and
-`EEP` command acceptance. Two manual power cycles (display confirmed dark and
-back on) did **not** demonstrate EEP recall: the unit retained settings changed
-after `EEP` instead of the saved values. Results:
-`docs/notes/psp-2010-results.md`. `internal/status` records `complete`
-implementation with `real-hardware-partial` validation; PSP-405/603, non-A
-format on hardware, 9600 baud, EEP recall/persistence semantics, offset
-application and readback capture remain unverified. The unit was left with
-output off, restored to 5 V / 5 V limit / 100 mA / 1 W, and in remote mode.
+`EEP` command acceptance. Further P2 hardware probes on the same unit:
+
+- status exchange latency 279–293 ms; latency/settle checks (`TestHardwarePSPLatencyDistribution`)
+- limit-coupling matrix (`SU`/`SI`/`SP`) and boundary setpoints
+  (`TestHardwarePSPLimitCouplingMatrix`, `TestHardwarePSPBoundarySetpoints`)
+- DTR deassertion silences replies and reassertion recovers
+  (`TestHardwarePSPDTRDependency`)
+- remote offset steps with `Q` remaining disabled (`TestHardwarePSPOffsetRemote`)
+- manual front-panel `+%`/`-%`/`NORMAL` test: `+%` at 110% gave `Q1100000`
+  and `V05.55`; `-%` at 90% gave `Q1000000` and `V04.55` (each 0.05 V above
+  simple 5.00 V × percentage); `KOD` cleared active offset bits while values
+  remained; values and safe settings restored
+- response-format A/non-A switching via interactive `URPSP2`/`URPSP1` within
+  15 s of power-on (`TestHardwarePSPFormatSetNonA`, `TestHardwarePSPFormatRestoreA`);
+  non-A switched to `CR LF` but kept the leading zero, and A was restored
+- 9600 8N1 probe got no reply; 2400 still worked (`TestHardwarePSP9600Baud`)
+- interactive EEP power-cycle probe (`TestHardwarePSPEEPPowerCycleProbe`):
+  another power cycle retained the post-EEP live settings (recall not
+  demonstrated)
+- interactive adapter unplug/replug probe (`TestHardwarePSPUnplugReplugProbe`):
+  call failed with `Unavailable`, reopen succeeded after replug
+
+Results: `docs/notes/psp-2010-results.md`. `internal/status` records `complete`
+implementation with `real-hardware-partial` validation; PSP-405/603, 9600 baud,
+EEP recall/persistence semantics, external-meter verification of output/offset
+voltage, and readback capture remain unverified. The unit was left with output
+off, restored to 5 V / 5 V limit / 100 mA / 1 W, offsets disabled
+(`B100/D50/Q0000000`), in A format and remote mode.
 
 ## Deferred and consequences
 
@@ -169,7 +190,11 @@ output off, restored to 5 V / 5 V limit / 100 mA / 1 W, and in remote mode.
   irregular few-Hz samples without timestamps, which does not meet the
   `PowerBatch` fixed-period model or the project's clock-honesty rules. A later
   phase needs its own timing/uncertainty design.
-- Setpoints, static limits and coupling were only exercised on one PSP-2010;
-  PSP-405/603 share the codec/profile table but are unverified on hardware.
+- Setpoints, static limits, coupling and timing were only exercised on one
+  PSP-2010; PSP-405/603 share the codec/profile table but are unverified on
+  hardware. The unit did not answer at 9600 baud.
+- Remote commands can be dropped when paced too tightly (one offset step lost
+  among commands sent 150–300 ms apart); keep at least one status exchange
+  between settings or use the plugin's one-command-at-a-time methods.
 - Readback accuracy varies by model and serial-number range in the manual and
   is not claimed by this control-only plugin.

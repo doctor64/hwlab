@@ -31,7 +31,9 @@ switched KOE/KOD and verified `off_on_close`.
 
 - **Response format is the "A" variant**: replies end `CR CR LF` and sub-10 V
   voltage readbacks carry a leading zero (`V05.00`). The parser accepts this and
-  the non-A `CR LF`/`V5.00` form (non-A is covered by tests only).
+  the non-A `CR LF` form; when switched to non-A with `URPSP2`, the unit still
+  emitted `V05.00` (see the format-switch probe below), so the manual's
+  leading-zero indicator is not reliable on this unit.
 - Example replies on the unit:
   - `L` → `V05.00A0.000W000.0U05I0.10P001F000010\r\r\n`
   - `V` → `V05.00`, `I` → `I0.10`, `U` → `U05`, `P` → `P1` (unpadded when
@@ -130,14 +132,87 @@ HWLAB_PSP_TEST_EEP=1 \
     this firmware or `EEP` has no observable effect). The unit was restored to
     5 V / 5 V limit / 100 mA / 1 W with output off afterwards.
 
+## Additional P2 probes (2026-12-25)
+
+- **Latency distribution** (`TestHardwarePSPLatencyDistribution`):
+  - `L` status exchange: 279–293 ms (avg 291 ms) over 8 queries at 2400 baud.
+  - `KOE` visible on the immediate follow-up `L`.
+  - `KOD` off after the 500 ms settle used by the plugin.
+  - `KF` fine-step flag visible after a 700 ms settle; `KN` clears it.
+  - `KO` toggles verified with 900 ms spacing.
+- **Limit coupling matrix** (`TestHardwarePSPLimitCouplingMatrix`):
+  - baseline `U5 I0.10 P1`
+  - `SU 10` → `U10 I0.10 P1`
+  - `SI 5.00` → `I5.00 P50`
+  - `SP 10` → `I1.00 P10`
+  - `SU 5` → `U5 I1.00 P5`
+  - `SP 1` → `I0.20 P1`
+  - `SI 0.10` → `I0.10 P1`
+- **Boundary setpoints** (`TestHardwarePSPBoundarySetpoints`):
+  - `SU 20 / SV 20.00` → `V20.00 U20 I0.10 P2`; `SV 0.00` → `V0.00`.
+  - `SI 0.005` (third decimal) accepted/rounded to `I0.01 P0`.
+  - At `U20`: `SIM` → `I9.99 P199`; `SPM` → `I9.95 P199`;
+    `SP 200` → `I9.95 P199`; `SI 10.00` → `I9.99 P200`.
+- **DTR dependency** (`TestHardwarePSPDTRDependency`): with DTR deasserted the
+  unit gave no reply within 500 ms; reasserting DTR restored status.
+- **Remote offset behavior** (`TestHardwarePSPOffsetRemote`): step-by-step
+  `SB+` moved `B100 → B103` and `SB-` restored `B100`; `Q` stayed disabled
+  (`-%=false, +%=false`), output stayed at `V05.00`. Rapid multi-step offset
+  commands (150–300 ms spacing) lost one step in one run; script one offset
+  step per status exchange (~0.5 s).
+- **Front-panel offset enable/application** (manual, interactive; base
+  `V5.00/U10/I0.10/P1`, `B100 D50 Q0000000`, output off):
+  - `+%`: set +% to 110 on the panel, turned output ON, pressed `+%`.
+    Remote readback: `L=V05.55A0.010W000.1U10I0.10P001F100010`, `V05.55`,
+    `B110 D50 Q1100000` (q1=-%=0, q2=+%=1 active). Simple expectation for
+    5.00 V × 110% is 5.50 V; readback was 0.05 V (1%) higher.
+  - Pressed `NORMAL` on the panel (cancelled the +% output), then set -% to
+    90, turned output ON and pressed `-%`: remote readback
+    `L=V04.55A0.012W000.1...F100010`, `V04.55`, `B110 D90 Q1000000`
+    (q1=1, q2=0). Simple expectation for 5.00 V × 90% is 4.50 V; readback
+    was again 0.05 V higher.
+  - Sending `KOD` turned the output off and cleared the active offset status
+    bits (`Q0000000`) while offset values remained (`B110 D90`).
+  - Restored remotely with paced `SB-` (10×) and `SD+` (40×) to `B100 D50`,
+    safe `V05.00/U05/I0.10/P001`, output off, `Q0000000`.
+  - These are unit V-readback values; an external meter was not attached.
+- **Response format** (`TestHardwarePSPResponseFormat`): current unit is A
+  format: `CR CR LF` and leading-zero `V05.00`, parsed correctly.
+- **Response-format switch** (`TestHardwarePSPFormatSetNonA` /
+  `TestHardwarePSPFormatRestoreA`, interactive with `URPSP2`/`URPSP1` within
+  15 s of power-on):
+  - non-A became active as `CR LF`, but the voltage field still had the
+    leading zero (`V05.00`, not `V5.00` as the manual says); the first probe
+    run failed only its assertion that expected `V5.00`, and that assertion
+    was corrected.
+  - `URPSP1` restored A format (`CR CR LF`, `V05.00`); unit left in A format
+    with safe settings and output off.
+  - `URPSP*` is not sent by the plugin; the parser accepts both terminators
+    and both heading-zero widths.
+- **9600 baud probe** (`TestHardwarePSP9600Baud`): no reply at 9600 8N1 within
+  600 ms; 2400 baud still reads the unit afterwards. Not supported/configured
+  on this unit.
+- **EEP power-cycle probe** (`TestHardwarePSPEEPPowerCycleProbe`, interactive):
+  saved `V04.00/U08/I0.30/P002` with `EEP`, changed live to
+  `V02.50/U06/I0.15/P001`, operator power cycle (display dark/back on): unit
+  started with the live B state. Result: EEP recall not demonstrated.
+- **Unplug/replug probe** (`TestHardwarePSPUnplugReplugProbe`, interactive):
+  an in-flight plugin call failed with `Unavailable` (`read reply: Port has
+  been closed`); after re-plug the plugin reopened and returned status
+  (`V05.00/U05/I0.10/P001`, output off).
+
 ## Not verified
 
-- PSP-405 / PSP-603 hardware profiles (codec/profile tests only).
-- Non-A response format on a real unit, and 9600 baud operation.
-- `EEP` recall/persistence semantics (two power cycles retained live settings
-  changed after `EEP`; see above), and offset enable/application to output.
-- Exact `SIM`/`SPM` maximum values (returned 9.99 A / 199 W; status is
-  authoritative).
+- PSP-405 / PSP-603 hardware profiles (codec/profile tests only; "Other
+  models" excluded).
+- 9600 baud operation: probe got no reply on this unit at 9600 8N1; 2400 works.
+- Physical output voltage/current and actual output-off removal against an
+  external meter/safe load (none attached; verification relies on the unit's
+  readback/status flag; front-panel offset readbacks at +110%/-90% were
+  5.55 V/4.55 V, 0.05 V above the simple 110%/90% of 5.00 V, and external
+  confirmation of the offset scaling/readback bias is pending).
+- Exact `SIM`/`SPM`/`SP 200`/`SI 10.00` rated maxima (observed 9.95–9.99 A,
+  199–200 W; returned status is authoritative) and full 10 A operation.
 - Readback capture (deferred; control-only MVP) and measurement accuracy.
-- The exact physical output state during `off_on_close` beyond the reopened
-  status/relay flag (no external meter attached; output left off).
+- `EEP` recall semantics: two power cycles retained post-`EEP` live settings;
+  whether NVRAM writes/readback are implemented on this firmware is unresolved.
