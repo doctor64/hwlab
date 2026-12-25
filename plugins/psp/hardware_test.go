@@ -835,13 +835,11 @@ func TestHardwarePSPDTRDependency(t *testing.T) {
 	_, err := d.queryLocked(protocol.CmdStatus())
 	d.mu.Unlock()
 	if err == nil {
-		t.Log("DTR deasserted: unit still answered (adapter/cable may not gate the line)")
+		t.Skip("DTR deassertion did not suppress replies (adapter/cable does not gate DTR); skipping dependency check")
 	} else {
 		t.Logf("DTR deasserted: %v (expected no reply)", err)
 	}
-	// If DTR gating is active, verify recovery. If the adapter does not gate
-	// DTR, a reply was still expected and the line is healthy; both paths
-	// require reasserting DTR and a readable status.
+	// DTR gating is active; verify recovery requires reasserting DTR.
 	d.mu.Lock()
 	if err := d.port.SetDTR(true); err != nil {
 		d.mu.Unlock()
@@ -1007,7 +1005,9 @@ func TestHardwarePSP9600Baud(t *testing.T) {
 	d, err := openDevice(defaultOpen, e, opts)
 	if err != nil {
 		t.Logf("9600 baud: no response from this unit (%v); verifying 2400 baud still works", err)
-		d2400, err := openDevice(defaultOpen, e, defaultOptions(e))
+		rec := defaultOptions(e)
+		rec.offOnClose = true
+		d2400, err := openDevice(defaultOpen, e, rec)
 		if err != nil {
 			t.Fatalf("2400 baud recovery failed: %v", err)
 		}
@@ -1046,6 +1046,35 @@ func hwStatusTimed(t *testing.T, d *device, timeout time.Duration) (protocol.Sta
 	return protocol.ParseStatus(line)
 }
 
+const (
+	interactiveTimeout  = 180 * time.Second
+	formatSwitchTimeout = 120 * time.Second
+)
+
+// waitInteractive polls check until done or timeout, failing with the last
+// detail so operator-dependent probes report what state they were waiting for.
+func waitInteractive(t *testing.T, what string, timeout, poll time.Duration, check func() (done bool, detail string)) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	last := ""
+	for {
+		done, detail := check()
+		if done {
+			return
+		}
+		if detail != "" {
+			last = detail
+		}
+		if time.Now().After(deadline) {
+			if last != "" {
+				t.Fatalf("%s not observed within %s (%s)", what, timeout, last)
+			}
+			t.Fatalf("%s not observed within %s", what, timeout)
+		}
+		time.Sleep(poll)
+	}
+}
+
 // TestHardwarePSPEEPPowerCycleProbe is interactive: it saves state A with
 // EEP, changes live state to B, then asks the operator to power-cycle the
 // unit and observes whether startup recalls A or retains B. It always leaves
@@ -1079,28 +1108,22 @@ func TestHardwarePSPEEPPowerCycleProbe(t *testing.T) {
 	t.Logf("live state after EEP (not saved): %s", live.Reply)
 
 	fmt.Fprintln(os.Stderr, ">>> POWER-CYCLE the PSP-2010 now: switch OFF until the display is dark, wait ~5 s, switch ON, wait for the display.")
-	deadline := time.Now().Add(180 * time.Second)
 	sawOffline := false
 	var after protocol.Status
-	for time.Now().Before(deadline) {
+	waitInteractive(t, "power-cycle off/on", interactiveTimeout, 250*time.Millisecond, func() (bool, string) {
 		st, err := hwStatusTimed(t, d, 700*time.Millisecond)
 		if err != nil {
 			sawOffline = true
-			time.Sleep(250 * time.Millisecond)
-			continue
+			return false, "unit offline; waiting for it to answer again"
 		}
 		if !sawOffline {
-			time.Sleep(250 * time.Millisecond)
-			continue
+			return false, "waiting for the power-off transition"
 		}
 		after = st
-		break
-	}
-	if !sawOffline {
-		t.Fatal("power-off was not observed within 180 s")
-	}
+		return true, ""
+	})
 	if after.Reply == "" {
-		t.Fatal("unit did not come back after power cycle within 180 s")
+		t.Fatal("unit did not come back after power cycle with a status reply")
 	}
 	t.Logf("after power cycle: %s", after.Reply)
 	recalled := after.VoltageV == saved.VoltageV && after.VoltageLimitV == saved.VoltageLimitV &&
@@ -1141,39 +1164,35 @@ func TestHardwarePSPUnplugReplugProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Fprintln(os.Stderr, ">>> UNPLUG the USB-RS232 adapter now, wait ~2 s, then PLUG IT BACK IN.")
-	deadline := time.Now().Add(180 * time.Second)
-	sawError := false
-	for time.Now().Before(deadline) {
+	waitInteractive(t, "adapter unplug", interactiveTimeout, 100*time.Millisecond, func() (bool, string) {
 		req := &pluginv1.InvokeRequest{DeviceId: e.ID, Capability: pluginv1.CapPowerSource, Method: "status"}
 		_, err := p.Invoke(ctx, req)
 		if err != nil {
-			sawError = true
 			t.Logf("call while unplugged failed: %v", err)
-			break
+			return true, ""
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !sawError {
-		t.Fatal("unplug was not observed within 180 s")
-	}
+		return false, "status call still succeeds"
+	})
 	_ = p.CloseDevice(ctx, e.ID)
 	fmt.Fprintln(os.Stderr, ">>> unplug detected; waiting for the adapter to return...")
 	var after map[string]any
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(e.Path); err == nil {
-			if err := p.OpenDevice(ctx, e.ID, cfg); err == nil {
-				var err2 error
-				after, err2 = invoke(t, p, e.ID, "status", nil)
-				if err2 == nil {
-					break
-				}
-				_ = p.CloseDevice(ctx, e.ID)
-			}
+	waitInteractive(t, "adapter recovery after replug", interactiveTimeout, 400*time.Millisecond, func() (bool, string) {
+		if _, err := os.Stat(e.Path); err != nil {
+			return false, "serial device not present: " + err.Error()
 		}
-		time.Sleep(400 * time.Millisecond)
-	}
+		if err := p.OpenDevice(ctx, e.ID, cfg); err != nil {
+			return false, "open adapter: " + err.Error()
+		}
+		resp, err := p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: e.ID, Capability: pluginv1.CapPowerSource, Method: "status"})
+		if err != nil {
+			_ = p.CloseDevice(ctx, e.ID)
+			return false, "status after reopen: " + err.Error()
+		}
+		after = resp.GetResult().AsMap()
+		return true, ""
+	})
 	if after == nil {
-		t.Fatal("adapter/unit did not recover after replug within 180 s")
+		t.Fatal("adapter reopened but status result was empty")
 	}
 	t.Logf("after replug status: %#v", after)
 	if err := p.CloseDevice(ctx, e.ID); err != nil {
@@ -1258,7 +1277,7 @@ func TestHardwarePSPFormatSetNonA(t *testing.T) {
 	d, _ := hwRawDevice(t)
 	hwRestoreSafe(t, d)
 	fmt.Fprintln(os.Stderr, ">>> FORMAT PROBE 1/2: switch the PSP OFF until display dark, wait ~5 s, switch ON; the test sends URPSP2 automatically within 15 s.")
-	raw := hwSwitchResponseFormat(t, d, "URPSP2", "non-A", 120*time.Second)
+	raw := hwSwitchResponseFormat(t, d, "URPSP2", "non-A", formatSwitchTimeout)
 	if raw == "" {
 		t.Fatal("did not observe non-A response format after URPSP2")
 	}
@@ -1296,7 +1315,7 @@ func TestHardwarePSPFormatRestoreA(t *testing.T) {
 	}
 	d := &device{port: port, timeout: 2 * time.Second}
 	fmt.Fprintln(os.Stderr, ">>> FORMAT PROBE 2/2: switch the PSP OFF until display dark, wait ~5 s, switch ON; the test sends URPSP1 automatically within 15 s.")
-	raw := hwSwitchResponseFormat(t, d, "URPSP1", "A", 120*time.Second)
+	raw := hwSwitchResponseFormat(t, d, "URPSP1", "A", formatSwitchTimeout)
 	if raw == "" {
 		t.Fatal("did not observe A response format after URPSP1; device may still be in non-A mode")
 	}
