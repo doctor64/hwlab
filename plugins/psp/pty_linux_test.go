@@ -105,8 +105,8 @@ func TestPluginOverPTY(t *testing.T) {
 
 	p := New()
 	ctx := context.Background()
-	// A pty does not carry a usable DTR, so the test opens with dtr:false;
-	// real hardware keeps the default true.
+	// Pseudo-terminals have no modem lines, so the plugin skips DTR control
+	// on /dev/pts paths; real adapters get the explicit DTR level.
 	if err := p.OpenDevice(ctx, "psu", map[string]any{"dtr": false, "off_on_close": true, "timeout_ms": 1000.0}); err != nil {
 		t.Fatal(err)
 	}

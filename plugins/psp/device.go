@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,6 +76,10 @@ type device struct {
 	mu sync.Mutex // serialises commands and status exchanges
 }
 
+func isPtyPath(path string) bool {
+	return strings.HasPrefix(path, "/dev/pts/") || path == "/dev/ptmx"
+}
+
 // openDevice connects and probes the line with L. A port that does not answer
 // with a parseable L reply is not a PSP (or the cable/DTR is wrong).
 func openDevice(open Opener, e Entry, opts options) (*device, error) {
@@ -82,10 +87,15 @@ func openDevice(open Opener, e Entry, opts options) (*device, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.dtr {
-		if err := port.SetDTR(true); err != nil {
+	if !isPtyPath(opts.path) {
+		// dtr is the explicit desired DTR level: true asserts it (pin 4 /
+		// +12 V), false deasserts it. PTYs have no modem lines and skip this.
+		if err := port.SetDTR(opts.dtr); err != nil {
 			_ = port.Close()
-			return nil, fmt.Errorf("assert DTR (needed for pin 4 / +12 V and readback): %w", err)
+			if opts.dtr {
+				return nil, fmt.Errorf("assert DTR (needed for pin 4 / +12 V and readback): %w", err)
+			}
+			return nil, fmt.Errorf("deassert DTR: %w", err)
 		}
 	}
 	d := &device{

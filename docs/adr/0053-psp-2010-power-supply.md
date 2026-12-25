@@ -75,17 +75,20 @@ sending `L` to an unknown serial device can disturb it.
 - `HWLAB_PSP_HOSTS` lists supplies as comma-separated `name=port[@baud]`
   (default 2400, 8N1, no flow control), e.g. `psu=/dev/ttyUSB0`.
 - `OpenDevice` accepts `path`/`port`, `baud`, `model` (`psp-2010` default,
-  `psp-405`, `psp-603`), `timeout_ms`, `dtr` (default true) and
-  `off_on_close` (default false).
+  `psp-405`, `psp-603`), `timeout_ms`, `dtr` and `off_on_close` (default
+  false). `dtr` is the explicit desired level of the DTR modem line: default
+  true asserts it, false deasserts it (both call `SetDTR`); pseudo-terminal
+  paths such as `/dev/pts/N` have no modem lines and skip the DTR ioctl.
 - `HWLAB_PSP_FAKE=1` adds a synthetic device (`fake-psp`) for demos/tests.
 - Port I/O uses `plugins/uart`'s pure-Go `OpenPort` (no cgo).
 
 The PSP uses a custom RS-232 pinout (GTL-232A cable): pin 4 carries +12 V and
-is driven from PC DTR, so the plugin asserts DTR before probing. The
-programming manual names only the Advantech ADAM-4562 and MOXA UPort U1110 as
-recommended USB-RS-232 converters; error messages name the cable/DTR/permission
-checks. The plugin probes by sending `L\r` and requires a strictly parseable
-`L` reply.
+is driven from PC DTR, so the plugin asserts DTR before probing by default
+(setting `dtr:false` explicitly deasserts it; with DTR low the unit does not
+answer). The programming manual names only the Advantech ADAM-4562 and MOXA
+UPort U1110 as recommended USB-RS-232 converters; error messages name the
+cable/DTR/permission checks. The plugin probes by sending `L\r` and requires a
+strictly parseable `L` reply.
 
 ### Protocol handling observations
 

@@ -139,7 +139,8 @@ calibration voltage and needs no confirmation.
 
 The GW Instek PSP power supplies (`psp`, control-only) are configured with
 `HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0` (GTL-232A-type RS-232 cable; DTR is
-asserted) or `HWLAB_PSP_FAKE=1` for a synthetic device, then driven with
+asserted by default, `dtr:false` explicitly deasserts it) or
+`HWLAB_PSP_FAKE=1` for a synthetic device, then driven with
 `hwlab invoke psp/psu PowerSource.set_voltage --arg mv=3300 --yes` or as
 control-device steps in an experiment (`off_on_close: true` sends `KOD` when
 the run closes the device). `status` is a one-shot snapshot; continuous

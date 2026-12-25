@@ -1413,3 +1413,74 @@ func TestOffOnCloseReportsUnconfirmedOff(t *testing.T) {
 		t.Errorf("close count = %d, want 1", closes)
 	}
 }
+
+func TestOpenDeviceSetsExplicitDTRLevel(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	mkPort := func(initialDTR bool) *scriptedPort {
+		return &scriptedPort{dtr: initialDTR, reply: func(cmd string) string {
+			if cmd == "L" {
+				return good
+			}
+			return ""
+		}}
+	}
+	ctx := context.Background()
+
+	// dtr:false explicitly deasserts DTR.
+	sp := mkPort(true)
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0, "dtr": false}); err != nil {
+		t.Fatalf("open with dtr:false: %v", err)
+	}
+	sp.mu.Lock()
+	dtr := sp.dtr
+	sp.mu.Unlock()
+	if dtr {
+		t.Error("dtr:false did not deassert DTR")
+	}
+	_ = p.CloseDevice(ctx, "psu")
+
+	// Default dtr:true asserts DTR.
+	sp2 := mkPort(false)
+	p2 := pluginWithPort(sp2)
+	if err := p2.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	sp2.mu.Lock()
+	dtr = sp2.dtr
+	sp2.mu.Unlock()
+	if !dtr {
+		t.Error("default open did not assert DTR")
+	}
+	_ = p2.CloseDevice(ctx, "psu")
+
+	// SetDTR failure is reported distinctly for deassertion too.
+	sp3 := mkPort(true)
+	sp3.setDTRFail = errors.New("no modem control")
+	p3 := pluginWithPort(sp3)
+	err := p3.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0, "dtr": false})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "deassert DTR") {
+		t.Errorf("dtr:false SetDTR error = %v", err)
+	}
+	sp3.mu.Lock()
+	closes := sp3.closeCount
+	sp3.mu.Unlock()
+	if closes != 1 {
+		t.Errorf("close calls = %d, want 1", closes)
+	}
+}
+
+func TestOpenDeviceDTRFalseWithDTRGatedFakeFailsProbe(t *testing.T) {
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 10.0, "dtr": false})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("dtr:false probe on DTR-gated device err = %v", err)
+	}
+	f.mu.Lock()
+	dtr := f.dtr
+	f.mu.Unlock()
+	if dtr {
+		t.Error("fake DTR should have been deasserted")
+	}
+}
