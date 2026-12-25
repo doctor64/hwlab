@@ -60,15 +60,75 @@ switched KOE/KOD and verified `off_on_close`.
   - after `SI 0.10` with `U05`: `P001` (minimum/rounded 1 W).
   Setters return the post-command `L` snapshot, and the plugin makes no claim
   that independently requested coupled limits all survive.
+- **Query formatting quirks seen on hardware**:
+  - `P` query can be unpadded (`P1` vs `P001`).
+  - `D` query is unpadded when below 100 (`D50`, not `D050`); the parser
+    accepts 1–3 digits with the documented range check.
+  - `Q` returned `Q0000000` (7 digits) where the manual shows 6; the parser
+    accepts both widths and reads q1/q2 as minus/plus status.
 - **Remote mode**: any command set `remote=true` (`f5=1`); the panel remains in
   remote mode after the port closes/reopens and is only cleared with the
   physical `REM` key (not exercised by the automated test).
+
+## Deferred protocol commands (verified 2026-12-25)
+
+Run with:
+
+```sh
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 HWLAB_PSP_TEST_OUTPUT=1 \
+HWLAB_PSP_TEST_EEP=1 \
+  go test -tags=hardware ./plugins/psp -run 'TestHardwarePSP(DeferredCommands|EEP)' -v
+```
+
+`TestHardwarePSPDeferredCommands` passes (and restores 5 V / 5 V limit /
+100 mA / 1 W, output off). Observed results:
+
+- **Step mode**: `KF` sets the fine bit (`f3=1`) in `L` and `F`; `KN` clears
+  it. The flag change was visible after ~0.6 s (not at 0.2 s).
+- **Max limits** (from safe baseline U05/I0.10/P001):
+  - `SUM` → `U20` (confirms the 20 V PSP-2010 limit), `P002`.
+  - `SIM` → `I9.99`, `P199` (status is authoritative; not 10.00 A / 200 W).
+  - `SPM` → `P199`, `I9.95`.
+- **Offsets**:
+  - Initial `B100`, `D50`, `Q0000000` (offset status both disabled).
+  - `SB+` → `B101`; `SB-` → `B100`.
+  - `SD+` → `D51`; `SD-` → `D50`.
+  - Offset values were restored; enabling/applying offsets to the output was
+    not exercised (Q remained 000...).
+- **Increment commands** (baseline `U10 I1.00 P010`, output off):
+  - coarse `SV+`/`SV-`: `V05.00 → V06.00 → V05.00`.
+  - `SU+`/`SU-`: `U11 → U10`.
+  - `SI+`/`SI-`: `I1.10 (P11) → I1.00 (P10)`.
+  - `SP+`/`SP-`: `P11 / I1.10 → P10 / I1.00`.
+  - fine mode (`KF`): `SV+`/`SV-`: `V05.01 → V05.00` (10 mV step);
+    `SI+`/`SI-`: `I1.01 → I1.00` (10 mA step). The manual prose says 1 mV /
+    1 mA fine but its examples and the hardware show 10 mV / 10 mA.
+- **`KO` toggle**: toggled output on then off with ~0.8 s before the follow-up
+  query/next `KO`. A second `KO` sent about 0.5 s after the first was ignored
+  in one run; explicit `KOE`/`KOD` with the 500 ms off settle is safer.
+- **`EEP`**: `TestHardwarePSPEEP` (opt-in `HWLAB_PSP_TEST_EEP=1`) configured
+  5 V / 5 V limit / 100 mA / 1 W with output off, sent `EEP`, and verified the
+  unit stayed responsive with that state.
+  - Manual recall test 2026-12-25 (two power cycles, operator confirmed the
+    display went dark and came back on):
+    1. Saved `V04.00 / U08 / I0.30 / P002` with `EEP` (twice), then changed
+       live settings without `EEP` to `V02.50 / U06 / I0.15 / P001`; after
+       power cycle the unit still reported `V02.50 / U06 / I0.15 / P001`.
+    2. An earlier cycle with saved safe `V05.00 / U05 / I0.10 / P001` and live
+       `V03.00 / U07 / I0.20 / P001` likewise retained the live state.
+  - **EEP recall was not demonstrated**: the unit retained settings changed
+    after `EEP` across power cycles (either settings persist automatically on
+    this firmware or `EEP` has no observable effect). The unit was restored to
+    5 V / 5 V limit / 100 mA / 1 W with output off afterwards.
 
 ## Not verified
 
 - PSP-405 / PSP-603 hardware profiles (codec/profile tests only).
 - Non-A response format on a real unit, and 9600 baud operation.
-- `SIM`/`SUM`/`SPM`, `EEP`, offsets, step mode, increment commands and `KO`.
+- `EEP` recall/persistence semantics (two power cycles retained live settings
+  changed after `EEP`; see above), and offset enable/application to output.
+- Exact `SIM`/`SPM` maximum values (returned 9.99 A / 199 W; status is
+  authoritative).
 - Readback capture (deferred; control-only MVP) and measurement accuracy.
 - The exact physical output state during `off_on_close` beyond the reopened
   status/relay flag (no external meter attached; output left off).

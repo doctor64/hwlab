@@ -513,7 +513,10 @@ func ParseOffsetMinus(reply string) (int, error) {
 
 func parseOffset(reply string, letter byte, min, max int) (int, error) {
 	p := &scanner{s: reply}
-	v, err := p.intValue(letter, 3, 3)
+	// The manual shows D050, but hardware returned D50 when the value is
+	// below 100; accept 1-3 digits with leading zeros optional and enforce
+	// the documented value range.
+	v, err := p.intValue(letter, 1, 3)
 	if err != nil {
 		return 0, err
 	}
@@ -526,10 +529,12 @@ func parseOffset(reply string, letter byte, min, max int) (int, error) {
 	return v, nil
 }
 
-// ParseOffsetStatus parses a Q reply: Qq1q2q3q4q5q6 (q1=-%, q2=+%, q3-q6 unused).
+// ParseOffsetStatus parses a Q reply. The manual documents Q plus 6 digits
+// (q1=-%, q2=+%, q3-q6 unused), but hardware returned Q0000000 (7 digits);
+// both widths are accepted and q1/q2 are the first two digits.
 func ParseOffsetStatus(reply string) (minus, plus bool, err error) {
-	if len(reply) != 7 || reply[0] != 'Q' {
-		return false, false, fmt.Errorf("offset status reply %q: want Q followed by 6 digits", reply)
+	if (len(reply) != 7 && len(reply) != 8) || reply[0] != 'Q' {
+		return false, false, fmt.Errorf("offset status reply %q: want Q followed by 6 or 7 digits", reply)
 	}
 	for i := 1; i < len(reply); i++ {
 		if reply[i] != '0' && reply[i] != '1' {

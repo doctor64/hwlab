@@ -649,18 +649,22 @@ Code, fixtures and passing tests are not hardware validation.
 - verified:
   - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay
   - one real PSP-2010 through a Prolific USB-RS232 adapter on /dev/ttyUSB0: status and safe cycle (5 V / 5 V limit / 100 mA / 1 W) passed, coupling and status formats logged (docs/notes/psp-2010-results.md)
+  - real PSP-2010 deferred-command probes: SUM/SIM/SPM (U20, I9.99/P199, P199/I9.95), SB±/SD± offsets and B/D/Q (D unpadded, Q 7 digits), KF/KN flags, SV±/SU±/SI±/SP± coarse and fine (10 mV/10 mA) increments, KO toggle with spacing, EEP command accepted (two power cycles retained post-EEP live settings; recall not demonstrated)
 - unverified:
   - PSP-405/603 on hardware
   - non-A response format (CR LF, V5.00) on hardware
   - 9600 baud operation
-  - SIM/SUM/SPM, EEP, offsets, step mode, increment commands and KO
-  - full 10 A setting: SI 10.00 returned I9.99 and SIM was not tested
+  - EEP recall/persistence semantics: two manual power cycles retained settings changed after EEP instead of the saved values
+  - offset enable/application to the output (Q stayed disabled)
+  - exact SIM/SPM maxima (observed I9.99 / P199; status is authoritative)
+  - full 10 A setting via SI methods
   - readback accuracy against a reference meter
 - known gaps:
   - control-only MVP: no readback capture stream or timeline measurements (status is a one-shot snapshot)
-  - no offset, step-mode, increment or EEP methods yet
+  - no offset, step-mode, increment, max-limit, KO or EEP methods exposed yet (codec verified on hardware)
   - 2400 baud: each L exchange takes about 0.28 s on the wire
   - KOD status/off transition takes ~0.3-0.4 s; plugin waits 500 ms before reading/closing
+  - KO should be spaced (~0.8 s observed reliable); explicit KOE/KOD is preferred
   - V reports the voltage value/clamped setpoint even while output is off
   - remote mode persists after close and is only cleared with the front-panel REM key
 

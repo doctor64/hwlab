@@ -43,8 +43,9 @@ capture stream.
 
 All mutating methods are `DANGER_CONFIRM`; core policy requires `--yes` /
 MCP `confirm=true`. No open/capture config applies a setpoint, so there are no
-`DangerousConfigKeys`. No `EEP`, offsets, increment steps, step-mode or max
-commands are exposed yet (the protocol package encodes/parses them).
+`DangerousConfigKeys`. The protocol package encodes/parses `EEP`, offsets,
+step-mode and increment/max commands, and they were verified on hardware, but
+they are not exposed as plugin methods yet.
 
 Integer milli-units follow the `ppk2` `PowerSource.set_voltage` contract and
 avoid float/JSON ambiguity. Model profiles enforce both ratings and resolution.
@@ -91,10 +92,16 @@ checks. The plugin probes by sending `L\r` and requires a strictly parseable
 - In the A format a sub-10 V readback gains a leading zero (`V05.00` vs
   `V5.00`). The parser is tolerant: leading zeros and variable integer widths
   are accepted rather than fixed-column slicing.
-- `I` query documents two decimals but its example is `I1.500` (three); the
+- I query documents two decimals but its example is `I1.500` (three); the
   `L` example shows `I5.00`. Both 2- and 3-decimal current limits parse.
 - Manual errata: `SD-` syntax shows `SB-` / hex `53 42 2D 0D`; the codec uses
   corrected `SD-` (`53 44 2D 0D`). The `D` table header says `Bbbb`.
+- Hardware formatting quirks: `D` below 100 is unpadded (`D50`), `P` can be
+  unpadded (`P1`), and `Q` returned 7 trailing digits (`Q0000000`) where the
+  manual shows 6. Parsers accept both documented and observed widths/ranges.
+- `KF`/`KN` fine/coarse flags became visible after ~0.6 s. Observed fine
+  increments were 10 mV (`SV±`) and 10 mA (`SI±`), matching the manual's
+  examples rather than its "1 mV / 1 mA" prose.
 - Relay bit `f1` polarity contradicts between manual sections: `L` says 0=on,
   1=off (its example agrees), `F` says 0=off, 1=on (its example agrees). A
   hardware run on 2026-12-25 resolved it: both `L` and `F` use **0=off, 1=on**.
@@ -136,14 +143,20 @@ test, a pty end-to-end control experiment through the core (including replay
 of recorded `invoke` events) and hardware-tagged tests exist.
 
 On 2026-12-25 one real PSP-2010 was exercised through a Prolific USB-RS232
-adapter: `TestHardwarePSPStatusOnly` and `TestHardwarePSPSafeCycle` passed
-(status, setpoints, voltage/current/power limits, KOE/KOD with settle delay,
-`off_on_close`, coupling observations; A-format `CR CR LF` and leading-zero
-readback observed). Results: `docs/notes/psp-2010-results.md`. `internal/status`
-therefore records `complete` implementation with `real-hardware-partial`
-validation; PSP-405/603, non-A format on hardware, 9600 baud, `SIM`/EEP/offset/
-step commands and readback capture remain unverified. The unit was left with
-output off and in remote mode.
+adapter: `TestHardwarePSPStatusOnly`, `TestHardwarePSPSafeCycle`,
+`TestHardwarePSPDeferredCommands` and `TestHardwarePSPEEP` passed. This
+verified status, setpoints, voltage/current/power limits, KOE/KOD with settle
+delay, `off_on_close`, coupling, A-format `CR CR LF`/leading-zero replies,
+`SUM`/`SIM`/`SPM`, `SB±`/`SD±` offsets with `B`/`D`/`Q` queries, `KF`/`KN`,
+`SV±`/`SU±`/`SI±`/`SP±` coarse/fine increments, `KO` with command spacing, and
+`EEP` command acceptance. Two manual power cycles (display confirmed dark and
+back on) did **not** demonstrate EEP recall: the unit retained settings changed
+after `EEP` instead of the saved values. Results:
+`docs/notes/psp-2010-results.md`. `internal/status` records `complete`
+implementation with `real-hardware-partial` validation; PSP-405/603, non-A
+format on hardware, 9600 baud, EEP recall/persistence semantics, offset
+application and readback capture remain unverified. The unit was left with
+output off, restored to 5 V / 5 V limit / 100 mA / 1 W, and in remote mode.
 
 ## Deferred and consequences
 

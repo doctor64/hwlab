@@ -379,8 +379,13 @@ func TestQueryParsers(t *testing.T) {
 	if v, err := ParseOffsetPlus("B150"); err != nil || v != 150 {
 		t.Errorf("ParseOffsetPlus = %v, %v", v, err)
 	}
-	if v, err := ParseOffsetMinus("D050"); err != nil || v != 50 {
-		t.Errorf("ParseOffsetMinus = %v, %v", v, err)
+	for _, tc := range []struct {
+		reply string
+		want  int
+	}{{"D050", 50}, {"D50", 50}, {"D051", 51}, {"D51", 51}, {"D100", 100}} {
+		if v, err := ParseOffsetMinus(tc.reply); err != nil || v != tc.want {
+			t.Errorf("ParseOffsetMinus(%q) = %v, %v; want %d", tc.reply, v, err, tc.want)
+		}
 	}
 	for _, tc := range []struct {
 		reply       string
@@ -390,6 +395,10 @@ func TestQueryParsers(t *testing.T) {
 		{"Q100000", true, false},
 		{"Q010000", false, true},
 		{"Q110000", true, true},
+		// Hardware returned 7 trailing digits (one extra unused bit).
+		{"Q0000000", false, false},
+		{"Q1000000", true, false},
+		{"Q0100000", false, true},
 	} {
 		minus, plus, err := ParseOffsetStatus(tc.reply)
 		if err != nil || minus != tc.minus || plus != tc.plus {
@@ -481,17 +490,17 @@ func TestMalformedReplies(t *testing.T) {
 			t.Errorf("ParsePowerLimit(%q) accepted", r)
 		}
 	}
-	for _, r := range []string{"B15", "B099", "B151", "B1500", "B15O"} {
+	for _, r := range []string{"", "B", "B15", "B099", "B151", "B1500", "B15O"} {
 		if _, err := ParseOffsetPlus(r); err == nil {
 			t.Errorf("ParseOffsetPlus(%q) accepted", r)
 		}
 	}
-	for _, r := range []string{"D50", "D049", "D101", "D0500", "D05O"} {
+	for _, r := range []string{"", "D", "D049", "D101", "D0500", "D05O"} {
 		if _, err := ParseOffsetMinus(r); err == nil {
 			t.Errorf("ParseOffsetMinus(%q) accepted", r)
 		}
 	}
-	for _, r := range []string{"Q", "Q10100", "Q1010000", "Q2", "Q10100x"} {
+	for _, r := range []string{"Q", "Q10100", "Q10100000", "Q2", "Q10100x", "Q101000x"} {
 		if _, _, err := ParseOffsetStatus(r); err == nil {
 			t.Errorf("ParseOffsetStatus(%q) accepted", r)
 		}
