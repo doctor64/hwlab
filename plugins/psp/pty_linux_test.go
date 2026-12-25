@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/faronov/hwlab/internal/app"
+	"github.com/faronov/hwlab/internal/apperr"
 	"github.com/faronov/hwlab/internal/config"
 	"github.com/faronov/hwlab/internal/experiment"
 	"github.com/faronov/hwlab/internal/policy"
@@ -228,4 +229,189 @@ func TestControlDeviceThroughCore(t *testing.T) {
 		t.Errorf("device setpoints v=%d i=%d", v, i)
 	}
 	waitOutput(t, f, false)
+}
+
+func newPTYApp(t *testing.T) (*app.App, *fakePSP) {
+	t.Helper()
+	master, slave := openPTY(t)
+	f := newFakePSP()
+	serveFake(t, master, f)
+	t.Setenv(HostsEnv, "psu="+slave)
+	cfg := config.Config{Home: t.TempDir(), PluginPaths: []string{testutil.BuildPlugin(t, "psp"), testutil.BuildPlugin(t, "fake")}}
+	cfg.SessionsDir = filepath.Join(cfg.Home, "sessions")
+	a := app.New(cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { a.Close(context.Background()) })
+	return a, f
+}
+
+func ptyDevice() experiment.DeviceSpec {
+	return experiment.DeviceSpec{
+		Alias: "psu", Plugin: "psp", Device: "psu",
+		Requires: []string{pluginv1.CapPowerSource},
+		Config:   map[string]any{"dtr": false, "off_on_close": true, "timeout_ms": 1000.0},
+	}
+}
+
+func waitFakeOn(t *testing.T, f *fakePSP, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f.mu.Lock()
+		got := f.outputOn
+		f.mu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake output_on = %v, want %v", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Cancelling an experiment after KOE must still close the PSP with off_on_close
+// and leave the output off, even though no later step runs.
+func TestAbortExperimentAfterKOEDoesNotLeaveOutputOn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a, f := newPTYApp(t)
+	exp := &experiment.Experiment{
+		Name: "psp-abort-on", Duration: experiment.Duration(2 * time.Second),
+		Devices: []experiment.DeviceSpec{ptyDevice()},
+		Steps: []experiment.Step{
+			{Name: "on", At: experiment.Duration(40 * time.Millisecond), Device: "psu", Call: "PowerSource.set_output", Args: map[string]any{"on": true}},
+			// Keeps the control-only run alive until it is cancelled.
+			{Name: "late-off", At: experiment.Duration(1500 * time.Millisecond), Device: "psu", Call: "PowerSource.set_output", Args: map[string]any{"on": false}},
+		},
+	}
+	type result struct {
+		res *app.RunResult
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, err := a.RunExperiment(ctx, exp, true)
+		done <- result{res, err}
+	}()
+	waitFakeOn(t, f, true)
+	time.Sleep(50 * time.Millisecond) // let the invoke step finish recording
+	cancel()
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("aborted experiment did not finish")
+	}
+	if got.err == nil || app.Classify(got.err).Code != apperr.Cancelled {
+		t.Errorf("abort err = %v, want Cancelled", got.err)
+	}
+	if got.res == nil || got.res.Status != "aborted" {
+		t.Errorf("abort result = %+v", got.res)
+	}
+	waitFakeOn(t, f, false)
+}
+
+// A failed step ends the run; off_on_close must still switch the output off.
+func TestFailedStepStillClosesOutput(t *testing.T) {
+	a, f := newPTYApp(t)
+	exp := &experiment.Experiment{
+		Name: "psp-failed-step", Duration: experiment.Duration(2 * time.Second),
+		Devices: []experiment.DeviceSpec{ptyDevice()},
+		Steps: []experiment.Step{
+			{Name: "on", At: experiment.Duration(40 * time.Millisecond), Device: "psu", Call: "PowerSource.set_output", Args: map[string]any{"on": true}},
+			{Name: "bad", At: experiment.Duration(120 * time.Millisecond), Device: "psu", Call: "PowerSource.set_voltage", Args: map[string]any{"mv": 3305.0}},
+		},
+	}
+	res, err := a.RunExperiment(context.Background(), exp, true)
+	if err == nil || app.Classify(err).Code != apperr.StepFailed {
+		t.Errorf("failed-step err = %v", err)
+	}
+	if res == nil {
+		t.Fatal("nil run result")
+	}
+	waitFakeOn(t, f, false)
+}
+
+// noDTRPort wraps a pty port and accepts SetDTR: a pty has no modem lines.
+type noDTRPort struct{ Port }
+
+func (noDTRPort) SetDTR(bool) error { return nil }
+
+// A transient invoke with the real plugin over a pty leaves the output on
+// (off_on_close is only active when the device is opened with that config).
+func TestTransientInvokeOverPTYLeavesOutputOn(t *testing.T) {
+	master, slave := openPTY(t)
+	f := newFakePSP()
+	serveFake(t, master, f)
+	entry := Entry{ID: "psu", Path: slave, Baud: 2400, Source: "env"}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(e Entry, path string, baud int) (Port, error) {
+			port, err := OpenPort(path, baud)
+			if err != nil {
+				return nil, err
+			}
+			return noDTRPort{port}, nil
+		},
+	)
+	res, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["on"] != true {
+		t.Errorf("result = %#v", res)
+	}
+	waitFakeOn(t, f, true)
+	// The lease closed the pty slave; that ends serveFake on the master, so
+	// clean up the synthetic model directly (the real unit would stay on
+	// until an explicit KOD / off_on_close open).
+	f.mu.Lock()
+	f.outputOn = false
+	f.mu.Unlock()
+}
+
+// A PSP control device and a measurement capture run on the same timeline:
+// the invoke events and the captured stream coexist in one session.
+func TestPSPControlAlongsideCapture(t *testing.T) {
+	a, f := newPTYApp(t)
+	exp := &experiment.Experiment{
+		Name: "psp-plus-capture", Duration: experiment.Duration(250 * time.Millisecond),
+		Devices: []experiment.DeviceSpec{
+			ptyDevice(),
+			{Alias: "pwr", Plugin: "fake", Device: "power0", Requires: []string{"PowerMeasurement"},
+				Config: map[string]any{"realtime": true}},
+		},
+		Steps: []experiment.Step{
+			{Name: "v", At: experiment.Duration(30 * time.Millisecond), Device: "psu", Call: "PowerSource.set_voltage", Args: map[string]any{"mv": 5000.0}},
+			{Name: "on", At: experiment.Duration(60 * time.Millisecond), Device: "psu", Call: "PowerSource.set_output", Args: map[string]any{"on": true}},
+			{Name: "off", At: experiment.Duration(150 * time.Millisecond), Device: "psu", Call: "PowerSource.set_output", Args: map[string]any{"on": false}},
+		},
+	}
+	res, err := a.RunExperiment(context.Background(), exp, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "complete" || res.Error != "" || res.Samples == 0 {
+		t.Fatalf("run: %+v", res)
+	}
+	info, err := a.SessionInfo(res.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Streams) == 0 {
+		t.Errorf("session has no sample stream: %+v", info)
+	}
+	evs, err := a.QueryTimeline(app.TimelineQuery{Session: res.SessionID, Types: []string{timeline.TypeInvoke}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 3 {
+		t.Fatalf("want 3 invoke events, got %d: %+v", len(evs), evs)
+	}
+	for _, e := range evs {
+		if e.Data["ok"] != true {
+			t.Errorf("step failed: %+v", e)
+		}
+	}
+	waitFakeOn(t, f, false)
 }

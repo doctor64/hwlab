@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -367,6 +369,16 @@ type scriptedPort struct {
 	dtr     bool
 	timeout time.Duration
 	closed  bool
+
+	maxRead       int   // if >0, Read returns at most this many bytes
+	closeCount    int   // Close calls
+	afterDrainErr error // Read error once tx is empty
+	setDTRFail    error // SetDTR error
+	resetFail     error // ResetInput error
+	writeFail     error // Write error
+	readFail      error // Read error while tx is empty (before timeout)
+	closeFail     error // Close error
+	afterWrite    func(cmd string)
 }
 
 func (s *scriptedPort) Write(p []byte) (int, error) {
@@ -374,6 +386,9 @@ func (s *scriptedPort) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	if s.closed {
 		return 0, errors.New("closed")
+	}
+	if s.writeFail != nil {
+		return 0, s.writeFail
 	}
 	for _, b := range p {
 		if b != '\r' {
@@ -388,6 +403,9 @@ func (s *scriptedPort) Write(p []byte) (int, error) {
 				s.tx = append(s.tx, r...)
 			}
 		}
+		if s.afterWrite != nil {
+			s.afterWrite(cmd)
+		}
 	}
 	return len(p), nil
 }
@@ -399,10 +417,24 @@ func (s *scriptedPort) Read(p []byte) (int, error) {
 		return 0, errors.New("closed")
 	}
 	if len(s.tx) > 0 {
-		n := copy(p, s.tx)
+		max := len(p)
+		if s.maxRead > 0 && max > s.maxRead {
+			max = s.maxRead
+		}
+		n := copy(p[:max], s.tx)
 		s.tx = s.tx[n:]
 		s.mu.Unlock()
 		return n, nil
+	}
+	if s.afterDrainErr != nil {
+		err := s.afterDrainErr
+		s.mu.Unlock()
+		return 0, err
+	}
+	if s.readFail != nil {
+		err := s.readFail
+		s.mu.Unlock()
+		return 0, err
 	}
 	d := s.timeout
 	s.mu.Unlock()
@@ -415,8 +447,9 @@ func (s *scriptedPort) Read(p []byte) (int, error) {
 func (s *scriptedPort) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closeCount++
 	s.closed = true
-	return nil
+	return s.closeFail
 }
 func (s *scriptedPort) SetReadTimeout(d time.Duration) error {
 	s.mu.Lock()
@@ -427,12 +460,18 @@ func (s *scriptedPort) SetReadTimeout(d time.Duration) error {
 func (s *scriptedPort) SetDTR(on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.setDTRFail != nil {
+		return s.setDTRFail
+	}
 	s.dtr = on
 	return nil
 }
 func (s *scriptedPort) ResetInput() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.resetFail != nil {
+		return s.resetFail
+	}
 	s.tx = nil
 	return nil
 }
@@ -569,5 +608,519 @@ func TestConcurrentStatus(t *testing.T) {
 		if err != nil {
 			t.Errorf("concurrent status: %v", err)
 		}
+	}
+}
+
+func TestMethodSchemasMatchContract(t *testing.T) {
+	wantRequired := map[string][]string{
+		"status":            {},
+		"set_voltage":       {"mv"},
+		"set_voltage_limit": {"v"},
+		"set_current_limit": {"ma"},
+		"set_power_limit":   {"w"},
+		"set_output":        {"on"},
+	}
+	for _, m := range New().Info().GetMethods() {
+		var schema struct {
+			Type                 string         `json:"type"`
+			Properties           map[string]any `json:"properties"`
+			Required             []string       `json:"required"`
+			AdditionalProperties bool           `json:"additionalProperties"`
+		}
+		if err := json.Unmarshal([]byte(m.GetArgsSchemaJson()), &schema); err != nil {
+			t.Fatalf("%s schema: %v", m.GetName(), err)
+		}
+		if schema.Type != "object" || schema.AdditionalProperties {
+			t.Errorf("%s schema type=%q additionalProperties=%v; want object/false", m.GetName(), schema.Type, schema.AdditionalProperties)
+		}
+		want := wantRequired[m.GetName()]
+		if strings.Join(schema.Required, ",") != strings.Join(want, ",") {
+			t.Errorf("%s required=%v, want %v", m.GetName(), schema.Required, want)
+		}
+		for _, k := range want {
+			if schema.Properties[k] == nil {
+				t.Errorf("%s schema lacks property %q", m.GetName(), k)
+			}
+		}
+	}
+}
+
+func TestNewReadsEnvHostsAndFake(t *testing.T) {
+	t.Setenv(HostsEnv, "a=/dev/ttyUSB0,b=/dev/ttyUSB1@9600")
+	t.Setenv(FakeEnv, "1")
+	devs, err := New().ListDevices(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]*pluginv1.Device{}
+	for _, d := range devs {
+		got[d.GetId()] = d
+	}
+	if len(got) != 3 {
+		t.Fatalf("devices = %+v", devs)
+	}
+	if got["a"] == nil || got["a"].GetProperties()["baud"] != "2400" || got["a"].GetTransport() != "serial" {
+		t.Errorf("a = %+v", got["a"])
+	}
+	if got["b"] == nil || got["b"].GetProperties()["baud"] != "9600" {
+		t.Errorf("b = %+v", got["b"])
+	}
+	if got[FakeID] == nil || got[FakeID].GetProperties()["synthetic"] != "true" || got[FakeID].GetTransport() != "fake" {
+		t.Errorf("fake = %+v", got[FakeID])
+	}
+}
+
+func TestProbeFailureCleansUpPort(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup   func(*scriptedPort)
+		timeout float64
+		writes  int
+	}{
+		"dtr error": {
+			setup: func(sp *scriptedPort) { sp.setDTRFail = errors.New("no dtr") }, timeout: 100, writes: 0,
+		},
+		"malformed reply": {
+			setup:   func(sp *scriptedPort) { sp.reply = func(string) string { return "GARBAGE\r\n" } },
+			timeout: 100, writes: probeAttempts,
+		},
+		"timeout": {
+			setup:   func(sp *scriptedPort) { sp.reply = func(string) string { return "" } },
+			timeout: 10, writes: probeAttempts,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sp := &scriptedPort{}
+			tc.setup(sp)
+			p := pluginWithPort(sp)
+			err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": tc.timeout})
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("OpenDevice err = %v", err)
+			}
+			sp.mu.Lock()
+			closes, writes := sp.closeCount, len(sp.writes)
+			sp.mu.Unlock()
+			if closes != 1 {
+				t.Errorf("Close calls = %d, want 1", closes)
+			}
+			if writes != tc.writes {
+				t.Errorf("writes = %d, want %d", writes, tc.writes)
+			}
+		})
+	}
+}
+
+func TestCloseDeviceError(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}}
+	p := pluginWithPort(sp)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	sp.mu.Lock()
+	sp.closeFail = errors.New("close boom")
+	sp.mu.Unlock()
+	if err := p.CloseDevice(ctx, "psu"); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "close boom") {
+		t.Errorf("CloseDevice err = %v", err)
+	}
+	sp.mu.Lock()
+	closes := sp.closeCount
+	sp.mu.Unlock()
+	if closes != 1 {
+		t.Errorf("Close calls = %d", closes)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Errorf("second close after failed close: %v", err)
+	}
+}
+
+func TestOpenReplacesExistingDevice(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	mk := func() *scriptedPort {
+		return &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return good
+			}
+			return ""
+		}}
+	}
+	ports := []*scriptedPort{mk(), mk()}
+	next := 0
+	entry := Entry{ID: "psu", Source: "fake", Fake: true, Baud: 2400}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			port := ports[next]
+			next++
+			return port, nil
+		},
+	)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	ports[0].mu.Lock()
+	closed0, closeCalls0 := ports[0].closed, ports[0].closeCount
+	ports[0].mu.Unlock()
+	if !closed0 || closeCalls0 != 1 {
+		t.Errorf("old device closed=%v calls=%d", closed0, closeCalls0)
+	}
+	if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+		t.Fatalf("status on replacement: %v", err)
+	}
+	ports[1].mu.Lock()
+	writes1 := append([]string(nil), ports[1].writes...)
+	ports[1].mu.Unlock()
+	if len(writes1) < 2 || writes1[len(writes1)-1] != "L" {
+		t.Errorf("new port writes = %v", writes1)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.CloseDevice(ctx, "missing"); err != nil {
+		t.Errorf("close unknown: %v", err)
+	}
+}
+
+func TestInvokePortErrorsAndRecovery(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}}
+	p := pluginWithPort(sp)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 50.0}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.CloseDevice(ctx, "psu") }()
+
+	set := func(write, reset, read error, reply func(string) string) {
+		sp.mu.Lock()
+		sp.writeFail, sp.resetFail, sp.readFail, sp.reply = write, reset, read, reply
+		sp.mu.Unlock()
+	}
+	goodReply := func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}
+	set(errors.New("write boom"), nil, nil, goodReply)
+	if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+		t.Errorf("write error: %v", err)
+	}
+	set(nil, errors.New("reset boom"), nil, goodReply)
+	if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+		t.Errorf("reset error: %v", err)
+	}
+	set(nil, nil, errors.New("read boom"), nil)
+	if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+		t.Errorf("read error: %v", err)
+	}
+	set(nil, nil, nil, goodReply)
+	if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+		t.Errorf("recovery after port errors: %v", err)
+	}
+}
+
+func TestTransportFramingRobustness(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010"
+	for _, term := range []string{"\r\n", "\r\r\n"} {
+		t.Run("byte split "+strings.ReplaceAll(term, "\r", "CR"), func(t *testing.T) {
+			sp := &scriptedPort{maxRead: 1, reply: func(cmd string) string {
+				if cmd == "L" {
+					return good + term
+				}
+				return ""
+			}}
+			p := pluginWithPort(sp)
+			if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 500.0}); err != nil {
+				t.Fatal(err)
+			}
+			if res := mustInvoke(t, p, "psu", "status", nil); res["voltage_v"] != 5.0 {
+				t.Errorf("status = %#v", res)
+			}
+			_ = p.CloseDevice(context.Background(), "psu")
+		})
+	}
+
+	t.Run("partial line timeout", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return good + "\r\n"
+			}
+			return "V05.00" // no newline: query must time out
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 30.0}); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+			t.Errorf("partial line err = %v", err)
+		}
+		if d := time.Since(start); d > 500*time.Millisecond {
+			t.Errorf("partial line wait %s", d)
+		}
+		_ = p.CloseDevice(context.Background(), "psu")
+	})
+
+	t.Run("oversized reply", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return good + "\r\n"
+			}
+			return strings.Repeat("V", 300) // no newline, exceeds maxReplyBytes
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "exceeds") {
+			t.Errorf("oversized reply err = %v", err)
+		}
+		_ = p.CloseDevice(context.Background(), "psu")
+	})
+
+	t.Run("eof mid-line then recovery", func(t *testing.T) {
+		calls := 0
+		modeGood := true
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 || modeGood {
+				return good + "\r\n"
+			}
+			return "V05.0"
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatal(err)
+		}
+		modeGood = false
+		sp.mu.Lock()
+		sp.afterDrainErr = io.EOF
+		sp.mu.Unlock()
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+			t.Errorf("eof mid-line err = %v", err)
+		}
+		modeGood = true
+		sp.mu.Lock()
+		sp.afterDrainErr = nil
+		sp.mu.Unlock()
+		if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+			t.Errorf("recovery after EOF: %v", err)
+		}
+		_ = p.CloseDevice(context.Background(), "psu")
+	})
+
+	t.Run("coalesced and trailing lines", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return good + "\r\n"
+			}
+			return good + "\r\n" + "EXTRA\r\n" + good + "\r\n"
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+			t.Errorf("first coalesced status: %v", err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+			t.Errorf("second coalesced status after flush: %v", err)
+		}
+		_ = p.CloseDevice(context.Background(), "psu")
+	})
+}
+
+func TestConcurrentMixedInvokes(t *testing.T) {
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.CloseDevice(ctx, "psu") }()
+
+	req := func(method string, args map[string]any) *pluginv1.InvokeRequest {
+		r := &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: method}
+		if args != nil {
+			st, err := structpb.NewStruct(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Args = st
+		}
+		return r
+	}
+	requests := []*pluginv1.InvokeRequest{
+		req("status", nil),
+		req("set_voltage", map[string]any{"mv": 3300.0}),
+		req("set_voltage", map[string]any{"mv": 3400.0}),
+		req("set_current_limit", map[string]any{"ma": 100.0}),
+		req("set_current_limit", map[string]any{"ma": 200.0}),
+		req("set_power_limit", map[string]any{"w": 1.0}),
+		req("set_voltage_limit", map[string]any{"v": 10.0}),
+		req("status", nil),
+	}
+	errs := make(chan error, len(requests)*3)
+	var wg sync.WaitGroup
+	for _, r := range requests {
+		wg.Add(1)
+		go func(r *pluginv1.InvokeRequest) {
+			defer wg.Done()
+			for i := 0; i < 3; i++ {
+				if _, err := p.Invoke(ctx, r); err != nil {
+					errs <- err
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent invoke: %v", err)
+	}
+	res := mustInvoke(t, p, "psu", "status", nil)
+	if got := res["current_limit_a"]; got != 0.1 && got != 0.2 {
+		t.Errorf("current_limit_a = %v after concurrent setters", got)
+	}
+	if got := res["voltage_limit_v"]; got != 10.0 {
+		t.Errorf("voltage_limit_v = %v, want 10", got)
+	}
+}
+
+func TestExtraArgsRejected(t *testing.T) {
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.CloseDevice(ctx, "psu") }()
+
+	cases := []struct {
+		method string
+		args   map[string]any
+	}{
+		{"status", map[string]any{"extra": 1.0}},
+		{"set_voltage", map[string]any{"mv": 3300.0, "extra": true}},
+		{"set_voltage_limit", map[string]any{"v": 5.0, "mv": 5000.0}},
+		{"set_current_limit", map[string]any{"ma": 100.0, "extra": "x"}},
+		{"set_power_limit", map[string]any{"w": 1.0, "extra": nil}},
+		{"set_output", map[string]any{"on": true, "extra": 1.0}},
+	}
+	for _, c := range cases {
+		_, err := invoke(t, p, "psu", c.method, c.args)
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "unknown argument") {
+			t.Errorf("%s(%v): err = %v", c.method, c.args, err)
+		}
+	}
+	if f.voltageMV != 0 || f.outputOn {
+		t.Errorf("extra-arg call changed device state: %+v", f)
+	}
+}
+
+func TestArgumentBoundariesAllModels(t *testing.T) {
+	models := []struct {
+		name      string
+		maxMV     int
+		stepMV    int
+		maxMA     int
+		maxVLimit int
+	}{
+		{"psp-2010", 20000, 10, 10000, 20},
+		{"psp-405", 40000, 10, 5000, 40},
+		{"psp-603", 60000, 20, 3500, 60},
+	}
+	nonInt := []any{nil, "3300", true, 3300.5, math.Inf(1), 1e15}
+	for _, m := range models {
+		t.Run(m.name, func(t *testing.T) {
+			f := newFakePSP()
+			p := newTestPlugin(f)
+			ctx := context.Background()
+			if err := p.OpenDevice(ctx, "psu", map[string]any{"model": m.name}); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.CloseDevice(ctx, "psu") }()
+
+			// Valid min/max values are accepted.
+			for _, c := range []struct {
+				method string
+				args   map[string]any
+			}{
+				{"set_voltage", map[string]any{"mv": 0.0}},
+				{"set_voltage", map[string]any{"mv": float64(m.maxMV)}},
+				{"set_voltage_limit", map[string]any{"v": 0.0}},
+				{"set_voltage_limit", map[string]any{"v": float64(m.maxVLimit)}},
+				{"set_current_limit", map[string]any{"ma": 0.0}},
+				{"set_current_limit", map[string]any{"ma": float64(m.maxMA)}},
+				{"set_power_limit", map[string]any{"w": 0.0}},
+				{"set_power_limit", map[string]any{"w": 200.0}},
+			} {
+				if _, err := invoke(t, p, "psu", c.method, c.args); err != nil {
+					t.Errorf("valid %s(%v): %v", c.method, c.args, err)
+				}
+			}
+
+			bad := []struct {
+				method string
+				key    string
+				values []any
+			}{
+				{"set_voltage", "mv", []any{
+					-m.stepMV, m.maxMV + m.stepMV, m.maxMV + 1, m.maxMV - 1 + 0, 3300.5, -1,
+				}},
+				{"set_voltage_limit", "v", []any{-1, m.maxVLimit + 1, 5.5}},
+				{"set_current_limit", "ma", []any{-10, m.maxMA + 10, m.maxMA + 1, 1105.0, 5}},
+				{"set_power_limit", "w", []any{-1, 201, 50.5}},
+			}
+			// For step-1 also ensure a value strictly off the step grid.
+			if m.stepMV > 1 {
+				bad[0].values = append(bad[0].values, m.stepMV/2)
+			}
+			for _, b := range bad {
+				for _, v := range b.values {
+					if _, err := invoke(t, p, "psu", b.method, map[string]any{b.key: v}); status.Code(err) != codes.InvalidArgument {
+						t.Errorf("%s(%s=%v): err = %v, want InvalidArgument", b.method, b.key, v, err)
+					}
+				}
+				for _, v := range nonInt {
+					if _, err := invoke(t, p, "psu", b.method, map[string]any{b.key: v}); status.Code(err) != codes.InvalidArgument {
+						t.Errorf("%s(%s=%v): err = %v, want InvalidArgument", b.method, b.key, v, err)
+					}
+				}
+			}
+		})
 	}
 }

@@ -390,6 +390,9 @@ func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*plugin
 func invokeMethod(d *device, method string, args map[string]any) (map[string]any, error) {
 	switch method {
 	case "status":
+		if err := onlyArgs(method, args); err != nil {
+			return nil, err
+		}
 		st, err := d.status()
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, err.Error())
@@ -397,6 +400,9 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		return st.Map(), nil
 
 	case "set_voltage":
+		if err := onlyArgs(method, args, "mv"); err != nil {
+			return nil, err
+		}
 		mv, err := intArg(args, "mv")
 		if err != nil {
 			return nil, err
@@ -407,6 +413,9 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		return apply(d, protocol.SetVoltage(mv), "mv", mv)
 
 	case "set_voltage_limit":
+		if err := onlyArgs(method, args, "v"); err != nil {
+			return nil, err
+		}
 		v, err := intArg(args, "v")
 		if err != nil {
 			return nil, err
@@ -417,6 +426,9 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		return apply(d, protocol.SetVoltageLimit(v), "v", v)
 
 	case "set_current_limit":
+		if err := onlyArgs(method, args, "ma"); err != nil {
+			return nil, err
+		}
 		ma, err := intArg(args, "ma")
 		if err != nil {
 			return nil, err
@@ -427,6 +439,9 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		return apply(d, protocol.SetCurrentLimit(ma), "ma", ma)
 
 	case "set_power_limit":
+		if err := onlyArgs(method, args, "w"); err != nil {
+			return nil, err
+		}
 		w, err := intArg(args, "w")
 		if err != nil {
 			return nil, err
@@ -437,6 +452,9 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		return apply(d, protocol.SetPowerLimit(w), "w", w)
 
 	case "set_output":
+		if err := onlyArgs(method, args, "on"); err != nil {
+			return nil, err
+		}
 		on, ok := args["on"].(bool)
 		if !ok {
 			return nil, status.Error(codes.InvalidArgument, "set_output: on must be a boolean")
@@ -450,6 +468,21 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 	default:
 		return nil, status.Errorf(codes.Unimplemented, "method %q is not supported on PowerSource", method)
 	}
+}
+
+// onlyArgs enforces the additionalProperties=false contract declared by the
+// method argument schemas.
+func onlyArgs(method string, args map[string]any, allowed ...string) error {
+	ok := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		ok[k] = true
+	}
+	for k := range args {
+		if !ok[k] {
+			return status.Errorf(codes.InvalidArgument, "%s: unknown argument %q", method, k)
+		}
+	}
+	return nil
 }
 
 func apply(d *device, command, key string, value any) (map[string]any, error) {

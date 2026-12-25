@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -505,4 +507,92 @@ func TestMalformedReplies(t *testing.T) {
 			t.Errorf("ParseOffsetStatus(%q) accepted", r)
 		}
 	}
+}
+
+func TestHardwareObservedReplies(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "hardware_replies.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, reply, ok := strings.Cut(line, "\t")
+		if !ok {
+			t.Fatalf("bad fixture line %q", line)
+		}
+		seen++
+		switch {
+		case key == "L" || strings.HasPrefix(key, "L_"):
+			if _, err := ParseStatus(reply); err != nil {
+				t.Errorf("%s ParseStatus(%q): %v", key, reply, err)
+			}
+		case key == "V":
+			if v, err := ParseVoltage(reply); err != nil || v != 5 {
+				t.Errorf("ParseVoltage(%q) = %v, %v", reply, v, err)
+			}
+		case key == "U":
+			if v, err := ParseVoltageLimit(reply); err != nil || v != 5 {
+				t.Errorf("ParseVoltageLimit(%q) = %v, %v", reply, v, err)
+			}
+		case key == "I":
+			if v, err := ParseCurrentLimit(reply); err != nil || v != 0.1 {
+				t.Errorf("ParseCurrentLimit(%q) = %v, %v", reply, v, err)
+			}
+		case key == "P":
+			if v, err := ParsePowerLimit(reply); err != nil || v != 1 {
+				t.Errorf("ParsePowerLimit(%q) = %v, %v", reply, v, err)
+			}
+		case key == "F":
+			if _, err := ParseFlags(reply); err != nil {
+				t.Errorf("ParseFlags(%q): %v", reply, err)
+			}
+		case key == "B":
+			if v, err := ParseOffsetPlus(reply); err != nil || v != 100 {
+				t.Errorf("ParseOffsetPlus(%q) = %v, %v", reply, v, err)
+			}
+		case key == "D":
+			if v, err := ParseOffsetMinus(reply); err != nil || v != 50 {
+				t.Errorf("ParseOffsetMinus(%q) = %v, %v", reply, v, err)
+			}
+		case key == "Q":
+			if minus, plus, err := ParseOffsetStatus(reply); err != nil || minus || plus {
+				t.Errorf("ParseOffsetStatus(%q) = %v, %v, %v", reply, minus, plus, err)
+			}
+		default:
+			t.Errorf("unknown fixture key %q", key)
+		}
+	}
+	if seen != 13 {
+		t.Errorf("parsed %d fixture lines, want 13", seen)
+	}
+}
+
+func FuzzParsers(f *testing.F) {
+	for _, seed := range []string{
+		"V20.00A2.500W050.0U40I5.00P200F101100",
+		"V05.00A0.000W000.0U05I0.10P001F000010",
+		"V5.00A0.000W000.0U20I1.500P1F000000",
+		"F101100", "D50", "D050", "Q0000000", "Q110000", "B150", "P1", "U05",
+		"V05.00\r\r\n", "\xbe\x92rʺ\xfeA0.000W000.0U15I9.99P150F000010", "",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		_, _ = ParseStatus(s)
+		_, _ = ParseFlags(s)
+		_, _ = ParseVoltage(s)
+		_, _ = ParseCurrent(s)
+		_, _ = ParsePower(s)
+		_, _ = ParseVoltageLimit(s)
+		_, _ = ParseCurrentLimit(s)
+		_, _ = ParsePowerLimit(s)
+		_, _ = ParseOffsetPlus(s)
+		_, _ = ParseOffsetMinus(s)
+		_, _, _ = ParseOffsetStatus(s)
+		_, _ = StripTerminator(s)
+	})
 }
