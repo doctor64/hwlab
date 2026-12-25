@@ -1,0 +1,495 @@
+// Package psp is the hwlab plugin for GW Instek PSP-series programmable DC
+// power supplies (PSP-2010, PSP-405, PSP-603) over RS-232.
+//
+// The command/response codec lives in the protocol subpackage. The plugin is
+// a control-only PowerSource: it reports status, sets voltage/limits and
+// switches the output on or off. It advertises no capture capability;
+// readback capture/polling into the timeline is deliberately deferred.
+package psp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
+	"github.com/faronov/hwlab/pkg/pluginsdk"
+	"github.com/faronov/hwlab/plugins/psp/protocol"
+)
+
+const (
+	// HostsEnv lists configured supplies as comma-separated name=port[@baud]
+	// pairs, e.g. "psu=/dev/ttyUSB0". Serial ports are never probed unless
+	// configured: sending L to an unknown device can disturb it.
+	HostsEnv = "HWLAB_PSP_HOSTS"
+	// FakeEnv set to a value other than "" or "0" adds an in-process SYNTHETIC
+	// supply for demos and tests.
+	FakeEnv = "HWLAB_PSP_FAKE"
+	// FakeID is the device id of the synthetic supply.
+	FakeID = "fake-psp"
+)
+
+// Entry is one supply the plugin can open.
+type Entry struct {
+	ID     string
+	Path   string
+	Baud   int
+	Source string // "env" or "fake"
+	Fake   bool
+}
+
+// Lister enumerates configured supplies.
+type Lister func() ([]Entry, error)
+
+// Opener opens the port of an entry at path and baud. Tests inject fakes.
+type Opener func(e Entry, path string, baud int) (Port, error)
+
+// Plugin implements pluginsdk.Plugin.
+type Plugin struct {
+	list Lister
+	open Opener
+
+	mu   sync.Mutex
+	devs map[string]*device
+}
+
+type options struct {
+	model      string
+	profile    protocol.Profile
+	path       string
+	baud       int
+	timeout    time.Duration
+	dtr        bool
+	offOnClose bool
+}
+
+// New returns the plugin for the supplies configured in the environment.
+func New() *Plugin {
+	return NewWith(func() ([]Entry, error) {
+		es := parseHosts(os.Getenv(HostsEnv))
+		if v := os.Getenv(FakeEnv); v != "" && v != "0" {
+			es = append(es, Entry{ID: FakeID, Source: "fake", Fake: true, Baud: DefaultBaud})
+		}
+		return es, nil
+	}, defaultOpen)
+}
+
+// NewWith injects enumeration and port opening (tests).
+func NewWith(l Lister, o Opener) *Plugin {
+	return &Plugin{list: l, open: o, devs: map[string]*device{}}
+}
+
+func defaultOpen(e Entry, path string, baud int) (Port, error) {
+	if e.Fake {
+		return newFakePSP(), nil
+	}
+	return OpenPort(path, baud)
+}
+
+func parseHosts(v string) []Entry {
+	var out []Entry
+	for _, kv := range strings.Split(v, ",") {
+		kv = strings.TrimSpace(kv)
+		if kv == "" {
+			continue
+		}
+		name, rest, ok := strings.Cut(kv, "=")
+		name = strings.TrimSpace(name)
+		rest = strings.TrimSpace(rest)
+		if !ok || name == "" || rest == "" {
+			continue
+		}
+		baud := DefaultBaud
+		path := rest
+		if idx := strings.LastIndex(rest, "@"); idx > 0 {
+			if b, err := strconv.Atoi(rest[idx+1:]); err == nil {
+				if b < 1 || b > 12_000_000 {
+					continue
+				}
+				baud = b
+				path = rest[:idx]
+			}
+		}
+		if path == "" {
+			continue
+		}
+		out = append(out, Entry{ID: name, Path: path, Baud: baud, Source: "env"})
+	}
+	return out
+}
+
+func caps() []*pluginv1.Capability {
+	return []*pluginv1.Capability{{Id: pluginv1.CapPowerSource, Version: 1}}
+}
+
+func method(name, desc, schema string, danger pluginv1.Danger) *pluginv1.MethodSpec {
+	return &pluginv1.MethodSpec{Capability: pluginv1.CapPowerSource, Name: name, Description: desc, Danger: danger, ArgsSchemaJson: schema}
+}
+
+// Info implements pluginsdk.Plugin.
+func (p *Plugin) Info() *pluginv1.PluginInfo {
+	return &pluginv1.PluginInfo{
+		Id: "psp", Name: "GW Instek PSP programmable DC power supply", Vendor: "hwlab", Version: "0.1.0",
+		Capabilities: caps(),
+		Methods: []*pluginv1.MethodSpec{
+			method("status", "one-shot readback snapshot: output voltage/current/power, limits, status flags and the raw L reply (not a capture)",
+				`{"type":"object"}`, pluginv1.Danger_DANGER_SAFE),
+			method("set_voltage", "set the output voltage setpoint (SV); mv in millivolts; model rating and output resolution enforced; does not switch the output on",
+				`{"type":"object","properties":{"mv":{"type":"integer","minimum":0,"maximum":60000,"description":"output setpoint in millivolts (PSP-2010: 0..20000 in 10 mV steps; PSP-405: 0..40000 in 10 mV; PSP-603: 0..60000 in 20 mV)"}},"required":["mv"],"additionalProperties":false}`,
+				pluginv1.Danger_DANGER_CONFIRM),
+			method("set_voltage_limit", "set the voltage limit (SU); integer volts; model rating enforced; may adjust the power limit",
+				`{"type":"object","properties":{"v":{"type":"integer","minimum":0,"maximum":60,"description":"voltage limit in volts (PSP-2010: 0..20, PSP-405: 0..40, PSP-603: 0..60)"}},"required":["v"],"additionalProperties":false}`,
+				pluginv1.Danger_DANGER_CONFIRM),
+			method("set_current_limit", "set the current limit (SI); ma in milliamperes in documented 10 mA steps; the device may adjust the power limit; model rating enforced",
+				`{"type":"object","properties":{"ma":{"type":"integer","minimum":0,"maximum":10000,"description":"current limit in milliamperes in 10 mA steps (PSP-2010: 0..10000, PSP-405: 0..5000, PSP-603: 0..3500)"}},"required":["ma"],"additionalProperties":false}`,
+				pluginv1.Danger_DANGER_CONFIRM),
+			method("set_power_limit", "set the power limit (SP); integer watts; the device may adjust the current limit",
+				`{"type":"object","properties":{"w":{"type":"integer","minimum":0,"maximum":200,"description":"power limit in watts (all PSP models: 0..200)"}},"required":["w"],"additionalProperties":false}`,
+				pluginv1.Danger_DANGER_CONFIRM),
+			method("set_output", "switch the output on (KOE) or off (KOD); off is idempotent; remote mode locks the front panel until REM is pressed",
+				`{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false}`,
+				pluginv1.Danger_DANGER_CONFIRM),
+		},
+		// No DangerousConfigKeys: no capture or open applies a setpoint; only
+		// explicit method calls change the output.
+	}
+}
+
+// ListDevices implements pluginsdk.Plugin.
+func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
+	es, err := p.list()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*pluginv1.Device, 0, len(es))
+	for _, e := range es {
+		transport := "serial"
+		props := map[string]string{
+			"source": e.Source,
+			"path":   e.Path,
+			"baud":   strconv.Itoa(e.Baud),
+		}
+		name := "GW Instek PSP power supply"
+		if e.Fake {
+			transport = "fake"
+			props["synthetic"] = "true"
+			props["path"] = ""
+			name = "GW Instek PSP power supply (synthetic)"
+		}
+		out = append(out, &pluginv1.Device{
+			Id: e.ID, Name: name, Transport: transport, Capabilities: caps(), Properties: props,
+		})
+	}
+	return out, nil
+}
+
+func (p *Plugin) find(id string) (Entry, error) {
+	es, err := p.list()
+	if err != nil {
+		return Entry{}, status.Errorf(codes.Unavailable, "list configured PSP supplies: %v", err)
+	}
+	for _, e := range es {
+		if e.ID == id {
+			return e, nil
+		}
+	}
+	return Entry{}, status.Errorf(codes.NotFound,
+		"psp device %q is not configured: list it in %s as name=port[@baud] (e.g. psu=/dev/ttyUSB0) or enable %s", id, HostsEnv, FakeEnv)
+}
+
+func defaultOptions(e Entry) options {
+	baud := e.Baud
+	if baud == 0 {
+		baud = DefaultBaud
+	}
+	prof := protocol.DefaultProfile()
+	return options{
+		model:   prof.ID,
+		profile: prof,
+		path:    e.Path,
+		baud:    baud,
+		timeout: DefaultTimeout,
+		dtr:     true,
+	}
+}
+
+func parseOptions(base options, cfg map[string]any) (options, error) {
+	o := base
+	allowed := map[string]bool{
+		"model": true, "baud": true, "timeout_ms": true, "port": true, "path": true, "dtr": true, "off_on_close": true,
+	}
+	for k := range cfg {
+		if !allowed[k] {
+			return o, fmt.Errorf("unknown config key %q", k)
+		}
+	}
+	if v, ok := cfg["model"]; ok {
+		s, isStr := v.(string)
+		if !isStr || s == "" {
+			return o, errors.New("model must be a non-empty string")
+		}
+		prof, found := protocol.ProfileFor(s)
+		if !found {
+			return o, fmt.Errorf("unknown model %q (want psp-2010, psp-405 or psp-603)", s)
+		}
+		o.profile = prof
+		o.model = prof.ID
+	}
+	if v, ok := cfg["baud"]; ok {
+		b, isInt := toInt(v)
+		if !isInt || b < 1 || b > 12_000_000 {
+			return o, fmt.Errorf("baud %v: want 1..12000000", v)
+		}
+		o.baud = b
+	}
+	if v, ok := cfg["timeout_ms"]; ok {
+		ms, isInt := toInt(v)
+		if !isInt || ms < 1 || ms > 60_000 {
+			return o, fmt.Errorf("timeout_ms %v: want 1..60000", v)
+		}
+		o.timeout = time.Duration(ms) * time.Millisecond
+	}
+	var cfgPath string
+	for _, k := range []string{"path", "port"} {
+		v, ok := cfg[k]
+		if !ok {
+			continue
+		}
+		s, isStr := v.(string)
+		if !isStr || s == "" {
+			return o, fmt.Errorf("%s must be a non-empty string", k)
+		}
+		if cfgPath != "" && cfgPath != s {
+			return o, fmt.Errorf("path %q and port %q disagree", cfgPath, s)
+		}
+		cfgPath = s
+	}
+	if cfgPath != "" {
+		o.path = cfgPath
+	}
+	if v, ok := cfg["dtr"]; ok {
+		b, isBool := v.(bool)
+		if !isBool {
+			return o, errors.New("dtr must be true or false")
+		}
+		o.dtr = b
+	}
+	if v, ok := cfg["off_on_close"]; ok {
+		b, isBool := v.(bool)
+		if !isBool {
+			return o, errors.New("off_on_close must be true or false")
+		}
+		o.offOnClose = b
+	}
+	return o, nil
+}
+
+// OpenDevice implements pluginsdk.Plugin.
+func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
+	e, err := p.find(id)
+	if err != nil {
+		return err
+	}
+	opts, err := parseOptions(defaultOptions(e), cfg)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	d, err := openDevice(p.open, e, opts)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	p.mu.Lock()
+	old := p.devs[id]
+	p.devs[id] = d
+	p.mu.Unlock()
+	if old != nil {
+		_ = old.close()
+	}
+	return nil
+}
+
+// CloseDevice implements pluginsdk.Plugin.
+func (p *Plugin) CloseDevice(_ context.Context, id string) error {
+	p.mu.Lock()
+	d := p.devs[id]
+	delete(p.devs, id)
+	p.mu.Unlock()
+	if d == nil {
+		return nil
+	}
+	if err := d.close(); err != nil {
+		return status.Errorf(codes.Unavailable, "close %s: %v", id, err)
+	}
+	return nil
+}
+
+func (p *Plugin) device(id string) *device {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.devs[id]
+}
+
+// lease returns the open device or opens one for a single invoke, so
+// `hwlab invoke psp/psu ...` works without a prior experiment opening it.
+func (p *Plugin) lease(id string) (*device, func(), error) {
+	if d := p.device(id); d != nil {
+		return d, func() {}, nil
+	}
+	e, err := p.find(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	d, err := openDevice(p.open, e, defaultOptions(e))
+	if err != nil {
+		return nil, nil, status.Error(codes.Unavailable, err.Error())
+	}
+	return d, func() { _ = d.close() }, nil
+}
+
+// StartCapture implements pluginsdk.Plugin. The MVP is control-only.
+func (p *Plugin) StartCapture(context.Context, pluginsdk.CaptureRequest, *pluginsdk.Sink) (pluginsdk.Capture, *pluginsdk.CaptureStart, error) {
+	return nil, nil, status.Error(codes.Unimplemented, "psp is a control-only PowerSource in this version; readback capture is deferred (use status for a snapshot)")
+}
+
+// Invoke implements pluginsdk.Plugin.
+func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {
+	if req.GetCapability() != pluginv1.CapPowerSource {
+		return nil, status.Errorf(codes.Unimplemented, "capability %q is not supported (only PowerSource)", req.GetCapability())
+	}
+	args := req.GetArgs().AsMap()
+	if args == nil {
+		args = map[string]any{}
+	}
+	d, release, err := p.lease(req.GetDeviceId())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	res, err := invokeMethod(d, req.GetMethod(), args)
+	if err != nil {
+		return nil, err
+	}
+	s, err := structpb.NewStruct(res)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &pluginv1.InvokeResponse{Result: s}, nil
+}
+
+func invokeMethod(d *device, method string, args map[string]any) (map[string]any, error) {
+	switch method {
+	case "status":
+		st, err := d.status()
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		return st.Map(), nil
+
+	case "set_voltage":
+		mv, err := intArg(args, "mv")
+		if err != nil {
+			return nil, err
+		}
+		if err := d.rating.ValidateVoltageMV(mv); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "set_voltage: %v", err)
+		}
+		return apply(d, protocol.SetVoltage(mv), "mv", mv)
+
+	case "set_voltage_limit":
+		v, err := intArg(args, "v")
+		if err != nil {
+			return nil, err
+		}
+		if err := d.rating.ValidateVoltageLimit(v); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "set_voltage_limit: %v", err)
+		}
+		return apply(d, protocol.SetVoltageLimit(v), "v", v)
+
+	case "set_current_limit":
+		ma, err := intArg(args, "ma")
+		if err != nil {
+			return nil, err
+		}
+		if err := d.rating.ValidateCurrentMA(ma); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "set_current_limit: %v", err)
+		}
+		return apply(d, protocol.SetCurrentLimit(ma), "ma", ma)
+
+	case "set_power_limit":
+		w, err := intArg(args, "w")
+		if err != nil {
+			return nil, err
+		}
+		if err := d.rating.ValidatePowerW(w); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "set_power_limit: %v", err)
+		}
+		return apply(d, protocol.SetPowerLimit(w), "w", w)
+
+	case "set_output":
+		on, ok := args["on"].(bool)
+		if !ok {
+			return nil, status.Error(codes.InvalidArgument, "set_output: on must be a boolean")
+		}
+		cmd := protocol.OutputOff()
+		if on {
+			cmd = protocol.OutputOn()
+		}
+		return apply(d, cmd, "on", on)
+
+	default:
+		return nil, status.Errorf(codes.Unimplemented, "method %q is not supported on PowerSource", method)
+	}
+}
+
+func apply(d *device, command, key string, value any) (map[string]any, error) {
+	st, err := d.execute(command)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	return map[string]any{key: value, "status": st.Map()}, nil
+}
+
+func intArg(args map[string]any, key string) (int, error) {
+	v, ok := args[key]
+	if !ok {
+		return 0, status.Errorf(codes.InvalidArgument, "missing argument %q", key)
+	}
+	n, isInt := toInt(v)
+	if !isInt {
+		return 0, status.Errorf(codes.InvalidArgument, "%s must be an integer, got %v", key, v)
+	}
+	return n, nil
+}
+
+func toInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, false
+		}
+		return int(n), true
+	case float32:
+		return toInt(float64(n))
+	case int:
+		return n, true
+	case int32:
+		return int(n), true
+	case int64:
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, false
+		}
+		return int(n), true
+	}
+	return 0, false
+}
