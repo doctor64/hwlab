@@ -138,6 +138,12 @@ strictly parseable `L` reply.
 - One command/status exchange at a time per device; input flushed before each
   write; no retry after timeout (a late reply would desynchronise). Default
   timeout is 2 s because an `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
+- Setpoint commands (`SV`/`SU`/`SI`/`SP`) are idempotent and verified after
+  sending: bounded polling/retries check the expected `L` field (`SU` exact
+  voltage limit, `SI` exact current limit, `SP` requested/capacity-clamped
+  power, `SV` clamped voltage readback while output is off). A status that
+  never reflects the command returns `setpoint status not updated` instead of
+  silently returning the old snapshot.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port

@@ -59,16 +59,17 @@ type fakePSP struct {
 
 func newFakePSP() *fakePSP {
 	prof := protocol.DefaultProfile()
-	return &fakePSP{
+	f := &fakePSP{
 		profile:       prof,
 		baud:          DefaultBaud,
 		voltageLimit:  prof.MaxVoltageLimitV,
 		currentMA:     fakeMaxCurrentMA(prof),
-		powerW:        fakeMaxPowerW(prof),
 		offsetPlus:    100,
 		offsetMinus:   50,
 		wheelUnlocked: true,
 	}
+	f.powerW = f.clampPowerTarget(prof.MaxPowerW)
+	return f
 }
 
 // fakeMaxCurrentMA models the observed 10.00 A clamp to 9.99 A on PSP-2010.
@@ -77,14 +78,6 @@ func fakeMaxCurrentMA(p protocol.Profile) int {
 		return 9990
 	}
 	return p.MaxCurrentMA
-}
-
-// fakeMaxPowerW models the observed 200 W limit results at 199 W.
-func fakeMaxPowerW(p protocol.Profile) int {
-	if p.MaxPowerW > 199 {
-		return 199
-	}
-	return p.MaxPowerW
 }
 
 func clampInt(v, min, max int) int {
@@ -128,6 +121,24 @@ func (f *fakePSP) updateCurrentFromPower() {
 	}
 	ma := int(math.Round(float64(f.powerW) * 1000.0 / float64(f.voltageLimit)))
 	f.currentMA = clampInt(quantizeCurrentMA(ma), 0, fakeMaxCurrentMA(f.profile))
+}
+
+// powerCapacityW is the largest power limit the model reports at the current
+// voltage limit and maximum current setting (observed SP 200 at U5 -> P49,
+// at U20 -> P199).
+func (f *fakePSP) powerCapacityW() int {
+	if f.voltageLimit <= 0 {
+		return 0
+	}
+	return int(math.Floor(float64(f.voltageLimit) * float64(fakeMaxCurrentMA(f.profile)) / 1000.0))
+}
+
+func (f *fakePSP) clampPowerTarget(w int) int {
+	t := clampInt(w, 0, f.profile.MaxPowerW)
+	if cap := f.powerCapacityW(); t > cap {
+		t = cap
+	}
+	return t
 }
 
 func (f *fakePSP) SetDTR(on bool) error {
@@ -256,7 +267,7 @@ func (f *fakePSP) handle(cmd string) {
 		}
 	case "SP":
 		if v, ok := argFloat(fields); ok {
-			f.powerW = clampInt(int(math.Round(v)), 0, fakeMaxPowerW(f.profile))
+			f.powerW = f.clampPowerTarget(int(math.Round(v)))
 			f.updateCurrentFromPower()
 		}
 	case "SV+":
@@ -276,10 +287,10 @@ func (f *fakePSP) handle(cmd string) {
 		f.currentMA = clampInt(f.currentMA-cstep, 0, fakeMaxCurrentMA(f.profile))
 		f.updatePowerFromLimits()
 	case "SP+":
-		f.powerW = clampInt(f.powerW+1, 0, fakeMaxPowerW(f.profile))
+		f.powerW = clampInt(f.powerW+1, 0, f.clampPowerTarget(f.profile.MaxPowerW))
 		f.updateCurrentFromPower()
 	case "SP-":
-		f.powerW = clampInt(f.powerW-1, 0, fakeMaxPowerW(f.profile))
+		f.powerW = clampInt(f.powerW-1, 0, f.clampPowerTarget(f.profile.MaxPowerW))
 		f.updateCurrentFromPower()
 	case "SUM":
 		f.voltageLimit = f.profile.MaxVoltageLimitV
@@ -289,7 +300,7 @@ func (f *fakePSP) handle(cmd string) {
 		// Hardware SIM showed P199 at U20 (truncated product, unlike SI).
 		f.powerW = clampInt(int(math.Floor(float64(f.voltageLimit)*float64(f.currentMA)/1000.0)), 0, f.profile.MaxPowerW)
 	case "SPM":
-		f.powerW = fakeMaxPowerW(f.profile)
+		f.powerW = f.clampPowerTarget(f.profile.MaxPowerW)
 		f.updateCurrentFromPower()
 	case "KF":
 		f.fineStep = true

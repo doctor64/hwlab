@@ -31,6 +31,11 @@ const (
 	outputVerifyAttempts = 2
 	outputVerifyTimeout  = 1 * time.Second
 	outputVerifyPoll     = 100 * time.Millisecond
+	// setpointVerifyAttempts/Timeout bound verification of SV/SU/SI/SP
+	// setpoint commands whose status must reflect the expected value.
+	setpointVerifyAttempts = 2
+	setpointVerifyTimeout  = 1 * time.Second
+	setpointVerifyPoll     = 100 * time.Millisecond
 	// residualCurrentThresholdA is the current readback above zero seen after
 	// a first KOD (~0.009-0.011 A); KOE is ignored until a second KOD clears
 	// it to 0.000.
@@ -184,6 +189,48 @@ func (d *device) executeCtx(ctx context.Context, command string) (protocol.Statu
 		}
 	}
 	return d.statusLockedCtx(ctx)
+}
+
+// executeVerifiedCtx sends an idempotent setpoint command and verifies the
+// expected field in L with bounded retries. If the device keeps reporting a
+// stale value (dropped/delayed command), it returns an error instead of the
+// old status as success.
+func (d *device) executeVerifiedCtx(ctx context.Context, command, target string, verify func(protocol.Status) bool) (protocol.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.Status{}, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var last protocol.Status
+	for attempt := 0; attempt < setpointVerifyAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return protocol.Status{}, err
+		}
+		if err := d.writeLocked(command); err != nil {
+			return protocol.Status{}, err
+		}
+		deadline := time.Now().Add(setpointVerifyTimeout)
+		for {
+			if err := ctx.Err(); err != nil {
+				return protocol.Status{}, err
+			}
+			st, err := d.statusLockedCtx(ctx)
+			if err != nil {
+				return protocol.Status{}, fmt.Errorf("read status after %s: %w", target, err)
+			}
+			last = st
+			if verify(st) {
+				return st, nil
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			if err := sleepContext(ctx, setpointVerifyPoll); err != nil {
+				return protocol.Status{}, err
+			}
+		}
+	}
+	return last, fmt.Errorf("setpoint status not updated after %d commands (%s; last L reply %q)", setpointVerifyAttempts, target, last.Reply)
 }
 
 // setOutput sends KOE/KOD and verifies the output_on flag in the subsequent

@@ -467,7 +467,19 @@ func invokeMethod(ctx context.Context, d *device, method string, args map[string
 		if err := d.rating.ValidateVoltageMV(mv); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage: %v", err)
 		}
-		return apply(ctx, d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV })
+		return apply(ctx, d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV },
+			func(st protocol.Status) bool {
+				if st.OutputOn {
+					// V readback is the loaded output while on; only the
+					// off-state readback is a clamped setpoint check.
+					return true
+				}
+				expectedMV := mv
+				if limit := st.VoltageLimitV * 1000; expectedMV > limit {
+					expectedMV = limit
+				}
+				return math.Abs(st.VoltageV-float64(expectedMV)/1000) <= 0.0005
+			})
 
 	case "set_voltage_limit":
 		if err := onlyArgs(method, args, "v"); err != nil {
@@ -480,7 +492,8 @@ func invokeMethod(ctx context.Context, d *device, method string, args map[string
 		if err := d.rating.ValidateVoltageLimit(v); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage_limit: %v", err)
 		}
-		return apply(ctx, d, protocol.SetVoltageLimit(v), "v", v, "voltage_limit_v", func(st protocol.Status) any { return st.VoltageLimitV })
+		return apply(ctx, d, protocol.SetVoltageLimit(v), "v", v, "voltage_limit_v", func(st protocol.Status) any { return st.VoltageLimitV },
+			func(st protocol.Status) bool { return st.VoltageLimitV == v })
 
 	case "set_current_limit":
 		if err := onlyArgs(method, args, "ma"); err != nil {
@@ -493,7 +506,8 @@ func invokeMethod(ctx context.Context, d *device, method string, args map[string
 		if err := d.rating.ValidateCurrentMA(ma); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_current_limit: %v", err)
 		}
-		return apply(ctx, d, protocol.SetCurrentLimit(ma), "ma", ma, "current_limit_a", func(st protocol.Status) any { return st.CurrentLimitA })
+		return apply(ctx, d, protocol.SetCurrentLimit(ma), "ma", ma, "current_limit_a", func(st protocol.Status) any { return st.CurrentLimitA },
+			func(st protocol.Status) bool { return math.Abs(st.CurrentLimitA-float64(ma)/1000) <= 0.0005 })
 
 	case "set_power_limit":
 		if err := onlyArgs(method, args, "w"); err != nil {
@@ -506,7 +520,20 @@ func invokeMethod(ctx context.Context, d *device, method string, args map[string
 		if err := d.rating.ValidatePowerW(w); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_power_limit: %v", err)
 		}
-		return apply(ctx, d, protocol.SetPowerLimit(w), "w", w, "power_limit_w", func(st protocol.Status) any { return st.PowerLimitW })
+		return apply(ctx, d, protocol.SetPowerLimit(w), "w", w, "power_limit_w", func(st protocol.Status) any { return st.PowerLimitW },
+			func(st protocol.Status) bool {
+				expected := w
+				if expected > d.rating.MaxPowerW {
+					expected = d.rating.MaxPowerW
+				}
+				// The supply caps P at the U-limit * max current setting
+				// (observed SP 200: P199 at U20, P49 at U5).
+				capacity := int(math.Floor(float64(st.VoltageLimitV) * float64(d.rating.MaxCurrentSettingMA) / 1000.0))
+				if expected > capacity {
+					expected = capacity
+				}
+				return st.PowerLimitW == expected
+			})
 
 	case "set_output":
 		if err := onlyArgs(method, args, "on"); err != nil {
@@ -542,8 +569,8 @@ func onlyArgs(method string, args map[string]any, allowed ...string) error {
 	return nil
 }
 
-func apply(ctx context.Context, d *device, command, key string, value any, effectiveKey string, effective func(protocol.Status) any) (map[string]any, error) {
-	st, err := d.executeCtx(ctx, command)
+func apply(ctx context.Context, d *device, command, key string, value any, effectiveKey string, effective func(protocol.Status) any, verify func(protocol.Status) bool) (map[string]any, error) {
+	st, err := d.executeVerifiedCtx(ctx, command, fmt.Sprintf("%s=%v", key, value), verify)
 	if err != nil {
 		return nil, pluginError(err)
 	}

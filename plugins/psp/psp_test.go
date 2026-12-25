@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -487,6 +489,7 @@ func pluginWithPort(sp *scriptedPort) *Plugin {
 
 func TestCommandsWritten(t *testing.T) {
 	outputOn := false
+	voltage, voltageLimit, current, power := 5.0, 20.0, 10.0, 200
 	sp := &scriptedPort{
 		reply: func(cmd string) string {
 			if cmd != "L" {
@@ -496,14 +499,39 @@ func TestCommandsWritten(t *testing.T) {
 			if outputOn {
 				flags = "100010"
 			}
-			return "V05.00A0.000W000.0U20I10.00P200F" + flags + "\r\n"
+			v := voltage
+			if v > voltageLimit {
+				v = voltageLimit
+			}
+			return fmt.Sprintf("V%05.2fA0.000W000.0U%02dI%.2fP%03dF%s\r\n",
+				v, int(voltageLimit), current, power, flags)
 		},
 		afterWrite: func(cmd string) {
-			if cmd == "KOE" {
+			switch cmd {
+			case "KOE":
 				outputOn = true
-			}
-			if cmd == "KOD" {
+				return
+			case "KOD":
 				outputOn = false
+				return
+			}
+			fs := strings.Fields(cmd)
+			if len(fs) != 2 {
+				return
+			}
+			v, err := strconv.ParseFloat(fs[1], 64)
+			if err != nil {
+				return
+			}
+			switch fs[0] {
+			case "SV":
+				voltage = v
+			case "SU":
+				voltageLimit = v
+			case "SI":
+				current = v
+			case "SP":
+				power = int(math.Round(v))
 			}
 		},
 	}
@@ -1081,7 +1109,15 @@ func TestArgumentBoundariesAllModels(t *testing.T) {
 	nonInt := []any{nil, "3300", true, 3300.5, math.Inf(1), 1e15}
 	for _, m := range models {
 		t.Run(m.name, func(t *testing.T) {
+			prof, ok := protocol.ProfileFor(m.name)
+			if !ok {
+				t.Fatalf("no profile for %s", m.name)
+			}
 			f := newFakePSP()
+			f.profile = prof
+			f.voltageLimit = prof.MaxVoltageLimitV
+			f.currentMA = fakeMaxCurrentMA(prof)
+			f.powerW = f.clampPowerTarget(prof.MaxPowerW)
 			p := newTestPlugin(f)
 			ctx := context.Background()
 			if err := p.OpenDevice(ctx, "psu", map[string]any{"model": m.name}); err != nil {
@@ -2022,4 +2058,59 @@ func TestFakePSPHardwareFidelity(t *testing.T) {
 	if got := fakeQuery(t, d, "P"); got != "P10" {
 		t.Errorf("P query = %q, want P10 (unpadded)", got)
 	}
+}
+
+func TestSetpointVerificationRetriesAndFails(t *testing.T) {
+	mkStatus := func(u int) string {
+		return fmt.Sprintf("V05.00A0.000W000.0U%02dI9.99P199F000010\r\n", u)
+	}
+	// First status after SU 12 is stale (U20); polling within the bounded
+	// window picks up U12 without resending the command.
+	calls := 0
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd != "L" {
+			return ""
+		}
+		calls++
+		if calls <= 2 {
+			return mkStatus(20)
+		}
+		return mkStatus(12)
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := invoke(t, p, "psu", "set_voltage_limit", map[string]any{"v": 12.0})
+	if err != nil {
+		t.Fatalf("set_voltage_limit with delayed status: %v", err)
+	}
+	if res["effective"].(map[string]any)["voltage_limit_v"] != 12.0 {
+		t.Errorf("effective = %#v", res["effective"])
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	sp.mu.Unlock()
+	if strings.Join(writes, "|") != "L|SU 12|L|L" {
+		t.Errorf("writes = %v, want probe, SU 12, stale L, fresh L", writes)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+
+	// A status that never reflects the requested setting must fail with a
+	// "status not updated" error rather than returning the old value.
+	stale := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return mkStatus(20)
+		}
+		return ""
+	}}
+	p2 := pluginWithPort(stale)
+	if err := p2.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = invoke(t, p2, "psu", "set_voltage_limit", map[string]any{"v": 12.0})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "setpoint status not updated") {
+		t.Errorf("stale status err = %v", err)
+	}
+	_ = p2.CloseDevice(context.Background(), "psu")
 }
