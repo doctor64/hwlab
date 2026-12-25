@@ -91,7 +91,7 @@ func TestPSPDeviceInvokeAndRegistry(t *testing.T) {
 			continue
 		}
 		resm, _ := out["result"].(map[string]any)
-		if resm[tc.key] != tc.want || resm["status"] == nil {
+		if resm[tc.key] != tc.want || resm["status"] == nil || resm["requested"] == nil || resm["effective"] == nil {
 			t.Errorf("%s result = %#v", tc.method, resm)
 		}
 	}

@@ -42,8 +42,13 @@ capture stream.
 | `set_output` | `CONFIRM` | `on` bool | `KOE` / `KOD` | Output on/off; `KOD` is idempotent. |
 
 All mutating methods are `DANGER_CONFIRM`; core policy requires `--yes` /
-MCP `confirm=true`. No open/capture config applies a setpoint, so there are no
-`DangerousConfigKeys`. The protocol package encodes/parses `EEP`, offsets,
+MCP `confirm=true`. Setter results keep the requested key/value and add
+explicit `requested`/`effective` maps plus the full post-command `status`;
+`effective` is parsed from the device's `L` reply, so clamped or coupled
+limits are visible (e.g. `SI 10.00` reporting `I9.99`). `set_output` verifies
+the requested `output_on` flag within a bounded retry window and fails if the
+output does not switch. No open/capture config applies a setpoint, so there
+are no `DangerousConfigKeys`. The protocol package encodes/parses `EEP`, offsets,
 step-mode and increment/max commands, and they were verified on hardware, but
 they are not exposed as plugin methods yet.
 
@@ -123,8 +128,14 @@ checks. The plugin probes by sending `L\r` and requires a strictly parseable
   `hwlab invoke psp/psu PowerSource.set_output on=true` persists. Experiments
   can set `off_on_close: true`; close sends `KOD` and waits 500 ms before
   closing the port. Hardware showed the output-off status flag changes only
-  ~0.3–0.4 s after `KOD`; `set_output on=false` also waits 500 ms before its
-  follow-up `L`, so the returned snapshot is not stale.
+  ~0.3–0.4 s after `KOD`.
+- Hardware also showed that after a first `KOD` the current readback can stay
+  ~0.009–0.011 A with `output_on=false`, and `KOE` is ignored in that state
+  until a second `KOD` clears it to `0.000`. `set_output` verifies the requested
+  state with bounded retries, detects residual current, clears it with another
+  `KOD`, and retries `KOE`; `set_output off` also retries `KOD` once when
+  residual current is present. A call that still cannot confirm the state
+  returns an error instead of reporting success.
 - The read-only `L` probe at open retries up to 3 times: the first probe after
   a fresh adapter open once had a corrupted leading field while immediate
   retries were clean.

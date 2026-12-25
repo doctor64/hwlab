@@ -485,13 +485,27 @@ func pluginWithPort(sp *scriptedPort) *Plugin {
 }
 
 func TestCommandsWritten(t *testing.T) {
-	const statusReply = "V05.00A0.000W000.0U20I10.00P200F101100\r\n"
-	sp := &scriptedPort{reply: func(cmd string) string {
-		if cmd == "L" {
-			return statusReply
-		}
-		return ""
-	}}
+	outputOn := false
+	sp := &scriptedPort{
+		reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			flags := "000010"
+			if outputOn {
+				flags = "100010"
+			}
+			return "V05.00A0.000W000.0U20I10.00P200F" + flags + "\r\n"
+		},
+		afterWrite: func(cmd string) {
+			if cmd == "KOE" {
+				outputOn = true
+			}
+			if cmd == "KOD" {
+				outputOn = false
+			}
+		},
+	}
 	p := pluginWithPort(sp)
 	ctx := context.Background()
 	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
@@ -1123,4 +1137,191 @@ func TestArgumentBoundariesAllModels(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetterResultsExposeRequestedAndEffective(t *testing.T) {
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.CloseDevice(ctx, "psu") }()
+
+	for _, tc := range []struct {
+		method, key, effKey string
+		args                map[string]any
+		wantReq, wantEff    any
+	}{
+		{"set_voltage", "mv", "voltage_v", map[string]any{"mv": 3300.0}, 3300.0, 0.0},
+		{"set_voltage_limit", "v", "voltage_limit_v", map[string]any{"v": 12.0}, 12.0, 12.0},
+		{"set_current_limit", "ma", "current_limit_a", map[string]any{"ma": 1500.0}, 1500.0, 1.5},
+		{"set_power_limit", "w", "power_limit_w", map[string]any{"w": 50.0}, 50.0, 50.0},
+	} {
+		res := mustInvoke(t, p, "psu", tc.method, tc.args)
+		if res[tc.key] != tc.wantReq {
+			t.Errorf("%s top-level %s = %v, want %v", tc.method, tc.key, res[tc.key], tc.wantReq)
+		}
+		req, _ := res["requested"].(map[string]any)
+		if req == nil || req[tc.key] != tc.wantReq {
+			t.Errorf("%s requested = %#v, want %s=%v", tc.method, res["requested"], tc.key, tc.wantReq)
+		}
+		eff, _ := res["effective"].(map[string]any)
+		if eff == nil || eff[tc.effKey] != tc.wantEff {
+			t.Errorf("%s effective = %#v, want %s=%v", tc.method, res["effective"], tc.effKey, tc.wantEff)
+		}
+		if res["status"] == nil {
+			t.Errorf("%s missing status", tc.method)
+		}
+	}
+
+	on := mustInvoke(t, p, "psu", "set_output", map[string]any{"on": true})
+	if on["on"] != true || on["effective"].(map[string]any)["output_on"] != true ||
+		on["requested"].(map[string]any)["on"] != true {
+		t.Errorf("set_output on result = %#v", on)
+	}
+	off := mustInvoke(t, p, "psu", "set_output", map[string]any{"on": false})
+	if off["on"] != false || off["effective"].(map[string]any)["output_on"] != false {
+		t.Errorf("set_output off result = %#v", off)
+	}
+}
+
+func TestSetterEffectiveReflectsClampedStatus(t *testing.T) {
+	// The device reports I9.99 after SI 10.00; the result must expose both
+	// the requested 10000 mA and the effective 9.99 A rather than only 10000.
+	const clamped = "V05.00A0.000W000.0U05I9.99P199F000010\r\n"
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return clamped
+		}
+		return ""
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	res := mustInvoke(t, p, "psu", "set_current_limit", map[string]any{"ma": 10000.0})
+	if res["ma"] != 10000.0 || res["requested"].(map[string]any)["ma"] != 10000.0 {
+		t.Errorf("requested fields = %#v", res)
+	}
+	if got := res["effective"].(map[string]any)["current_limit_a"]; got != 9.99 {
+		t.Errorf("effective current_limit_a = %v, want 9.99", got)
+	}
+	if got := res["status"].(map[string]any)["current_limit_a"]; got != 9.99 {
+		t.Errorf("status current_limit_a = %v, want 9.99", got)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+}
+
+func TestSetOutputVerifiesStateAndRetries(t *testing.T) {
+	mkStatus := func(on bool, term string) string {
+		flags := "000010"
+		if on {
+			flags = "100010"
+		}
+		return "V05.00A0.000W000.0U20I10.00P200F" + flags + term
+	}
+	// First L after the probe reports off; after KOE, the first status
+	// query still reports off, the retry reports on.
+	calls := 0
+	sp := &scriptedPort{
+		reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			switch calls {
+			case 1:
+				return mkStatus(false, "\r\n") // probe
+			case 2:
+				return mkStatus(false, "\r\n") // first verification query (stale)
+			default:
+				return mkStatus(true, "\r\n")
+			}
+		},
+	}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+	if err != nil {
+		t.Fatalf("set_output on after retry: %v", err)
+	}
+	if res["effective"].(map[string]any)["output_on"] != true {
+		t.Errorf("effective output_on = %#v", res["effective"])
+	}
+	sp.mu.Lock()
+	n := len(sp.writes)
+	sp.mu.Unlock()
+	if n < 3 || sp.writes[n-1] != "L" {
+		t.Errorf("writes = %v", sp.writes)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+
+	// A unit that never reports the requested state must fail the call
+	// instead of returning success on the stale status.
+	sp2 := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return mkStatus(false, "\r\n")
+		}
+		return ""
+	}}
+	p2 := pluginWithPort(sp2)
+	if err := p2.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = invoke(t, p2, "psu", "set_output", map[string]any{"on": true})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "did not switch on") {
+		t.Errorf("set_output verification failure = %v", err)
+	}
+	_ = p2.CloseDevice(context.Background(), "psu")
+}
+
+func TestSetOutputClearsResidualOffBeforeRetryKOE(t *testing.T) {
+	// Real hardware leaves ~0.01 A current readback after a first KOD even
+	// though output_on is false; KOE is ignored until a second KOD clears it.
+	status := func(on bool, current string) string {
+		flags := "000010"
+		if on {
+			flags = "100010"
+		}
+		return "V05.00A" + current + "W000.0U20I10.00P200F" + flags + "\r\n"
+	}
+	calls := 0
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd != "L" {
+			return ""
+		}
+		calls++
+		switch calls {
+		case 1:
+			return status(false, "0.000") // probe
+		case 2:
+			return status(false, "0.010") // after KOE: ignored, residual current
+		case 3:
+			return status(false, "0.000") // after clearing KOD
+		default:
+			return status(true, "0.000") // KOE accepted
+		}
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+	if err != nil {
+		t.Fatalf("set_output on with residual current: %v", err)
+	}
+	if res["effective"].(map[string]any)["output_on"] != true {
+		t.Errorf("effective output_on = %#v", res["effective"])
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	sp.mu.Unlock()
+	want := []string{"L", "KOE", "L", "KOD", "L", "KOE", "L"}
+	if strings.Join(writes, "|") != strings.Join(want, "|") {
+		t.Errorf("writes = %v, want %v", writes, want)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
 }

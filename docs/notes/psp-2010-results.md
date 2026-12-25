@@ -43,8 +43,13 @@ switched KOE/KOD and verified `off_on_close`.
   and example description are wrong; `ParseStatus` now uses the same mapping as
   `ParseFlags`.
 - **Output-off latency**: the `L` flag changed to off only ~0.3–0.4 s after
-  `KOD` (a L sent immediately returned the stale on value). The plugin now waits
+  `KOD` (a L sent immediately returned the stale on value). The plugin waits
   500 ms after `KOD` before reading status or closing an `off_on_close` device.
+  After the first `KOD`, the current readback can remain ~0.009–0.011 A even
+  with `output_on=false`; a `KOE` sent in that state was ignored, while a
+  second `KOD` cleared the readback to `0.000` and the next `KOE` worked. The
+  plugin's `set_output` verification detects residual current, clears it with
+  a second `KOD`, and retries `KOE`.
 - **First probe glitch**: the first `L` after a fresh adapter open once returned
   a reply with its first field corrupted; immediate retries were clean. The
   read-only probe now retries `L` up to 3 times at open.

@@ -63,8 +63,8 @@ func TestPSPInvokeConfirmationAndMethods(t *testing.T) {
 		if got[m.key] != m.want {
 			t.Errorf("%s result = %#v, want %s=%v", m.method, got, m.key, m.want)
 		}
-		if got["status"] == nil {
-			t.Errorf("%s result lacks status: %#v", m.method, got)
+		if got["requested"] == nil || got["effective"] == nil || got["status"] == nil {
+			t.Errorf("%s result lacks requested/effective/status: %#v", m.method, got)
 		}
 	}
 

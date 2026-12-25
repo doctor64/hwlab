@@ -23,6 +23,15 @@ const (
 	outputOffSettle = 500 * time.Millisecond
 	// maxReplyBytes bounds a response line; valid replies are < 64 bytes.
 	maxReplyBytes = 256
+	// outputVerifyAttempts bounds KOE/KOD sends when the status flag does not
+	// confirm the requested state; both commands are idempotent.
+	outputVerifyAttempts = 2
+	outputVerifyTimeout  = 1 * time.Second
+	outputVerifyPoll     = 100 * time.Millisecond
+	// residualCurrentThresholdA is the current readback above zero seen after
+	// a first KOD (~0.009-0.011 A); KOE is ignored until a second KOD clears
+	// it to 0.000.
+	residualCurrentThresholdA = 0.0005
 	// probeAttempts bounds retries of the read-only L probe at open; the first
 	// reply after a fresh adapter open was once corrupted in its first field.
 	probeAttempts   = 3
@@ -120,13 +129,77 @@ func (d *device) execute(command string) (protocol.Status, error) {
 		if err := d.writeLocked(command); err != nil {
 			return protocol.Status{}, err
 		}
-		if command == protocol.OutputOff() {
+	}
+	return d.statusLocked()
+}
+
+// setOutput sends KOE/KOD and verifies the output_on flag in the subsequent
+// L reply, retrying within outputVerifyTimeout. KOD also waits the observed
+// output-off settle before the first status query.
+func (d *device) setOutput(on bool) (protocol.Status, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cmd := protocol.OutputOff()
+	target := "off"
+	if on {
+		cmd = protocol.OutputOn()
+		target = "on"
+	}
+	var last protocol.Status
+	for attempt := 0; attempt < outputVerifyAttempts; attempt++ {
+		if attempt > 0 && on && last.CurrentA > residualCurrentThresholdA {
+			// After a KOD the flag turns off before the current readback
+			// clears (~0.009-0.011 A); KOE is ignored in that state, and a
+			// second KOD clears it to 0.000. Do that before retrying KOE.
+			if err := d.writeLocked(protocol.OutputOff()); err != nil {
+				return protocol.Status{}, err
+			}
+			time.Sleep(outputOffSettle)
+			st, err := d.statusLocked()
+			if err != nil {
+				return protocol.Status{}, fmt.Errorf("clear residual output-off state: %w", err)
+			}
+			last = st
+		}
+		if err := d.writeLocked(cmd); err != nil {
+			return protocol.Status{}, err
+		}
+		if !on {
 			// The output-off relay/status changes ~0.3-0.4 s after KOD; an
 			// immediate L would return the stale output_on value.
 			time.Sleep(outputOffSettle)
 		}
+		deadline := time.Now().Add(outputVerifyTimeout)
+		for {
+			st, err := d.statusLocked()
+			if err != nil {
+				return protocol.Status{}, fmt.Errorf("read status after output %s: %w", target, err)
+			}
+			last = st
+			if on {
+				if st.OutputOn {
+					return st, nil
+				}
+				if st.CurrentA > residualCurrentThresholdA && attempt+1 < outputVerifyAttempts {
+					// KOE was ignored while a residual off current was
+					// still present; retry after clearing it with KOD.
+					break
+				}
+			} else if !st.OutputOn {
+				if st.CurrentA > residualCurrentThresholdA && attempt+1 < outputVerifyAttempts {
+					// Send another KOD to clear the residual readback so a
+					// later KOE is accepted.
+					break
+				}
+				return st, nil
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(outputVerifyPoll)
+		}
 	}
-	return d.statusLocked()
+	return last, fmt.Errorf("output did not switch %s after %d commands (status output_on=%v)", target, outputVerifyAttempts, last.OutputOn)
 }
 
 func (d *device) statusLocked() (protocol.Status, error) {

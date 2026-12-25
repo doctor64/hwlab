@@ -410,7 +410,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidateVoltageMV(mv); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage: %v", err)
 		}
-		return apply(d, protocol.SetVoltage(mv), "mv", mv)
+		return apply(d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV })
 
 	case "set_voltage_limit":
 		if err := onlyArgs(method, args, "v"); err != nil {
@@ -423,7 +423,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidateVoltageLimit(v); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage_limit: %v", err)
 		}
-		return apply(d, protocol.SetVoltageLimit(v), "v", v)
+		return apply(d, protocol.SetVoltageLimit(v), "v", v, "voltage_limit_v", func(st protocol.Status) any { return st.VoltageLimitV })
 
 	case "set_current_limit":
 		if err := onlyArgs(method, args, "ma"); err != nil {
@@ -436,7 +436,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidateCurrentMA(ma); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_current_limit: %v", err)
 		}
-		return apply(d, protocol.SetCurrentLimit(ma), "ma", ma)
+		return apply(d, protocol.SetCurrentLimit(ma), "ma", ma, "current_limit_a", func(st protocol.Status) any { return st.CurrentLimitA })
 
 	case "set_power_limit":
 		if err := onlyArgs(method, args, "w"); err != nil {
@@ -449,7 +449,7 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if err := d.rating.ValidatePowerW(w); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_power_limit: %v", err)
 		}
-		return apply(d, protocol.SetPowerLimit(w), "w", w)
+		return apply(d, protocol.SetPowerLimit(w), "w", w, "power_limit_w", func(st protocol.Status) any { return st.PowerLimitW })
 
 	case "set_output":
 		if err := onlyArgs(method, args, "on"); err != nil {
@@ -459,11 +459,11 @@ func invokeMethod(d *device, method string, args map[string]any) (map[string]any
 		if !ok {
 			return nil, status.Error(codes.InvalidArgument, "set_output: on must be a boolean")
 		}
-		cmd := protocol.OutputOff()
-		if on {
-			cmd = protocol.OutputOn()
+		st, err := d.setOutput(on)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
 		}
-		return apply(d, cmd, "on", on)
+		return setterResult(st, "on", on, "output_on", st.OutputOn), nil
 
 	default:
 		return nil, status.Errorf(codes.Unimplemented, "method %q is not supported on PowerSource", method)
@@ -485,12 +485,25 @@ func onlyArgs(method string, args map[string]any, allowed ...string) error {
 	return nil
 }
 
-func apply(d *device, command, key string, value any) (map[string]any, error) {
+func apply(d *device, command, key string, value any, effectiveKey string, effective func(protocol.Status) any) (map[string]any, error) {
 	st, err := d.execute(command)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	return map[string]any{key: value, "status": st.Map()}, nil
+	return setterResult(st, key, value, effectiveKey, effective(st)), nil
+}
+
+// setterResult keeps the requested key/value as a top-level compatibility
+// field and returns explicit requested/effective maps plus the full post-
+// command status. Effective values come from the device's L reply, so a
+// clamped or coupled limit is visible instead of echoing only the request.
+func setterResult(st protocol.Status, key string, requested any, effectiveKey string, effective any) map[string]any {
+	return map[string]any{
+		key:         requested,
+		"requested": map[string]any{key: requested},
+		"effective": map[string]any{effectiveKey: effective},
+		"status":    st.Map(),
+	}
 }
 
 func intArg(args map[string]any, key string) (int, error) {
