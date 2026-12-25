@@ -5,10 +5,11 @@
 //
 // The protocol is not SCPI. Commands are short, case-sensitive ASCII words
 // terminated by a single CR (0x0D). Responses end in CR LF, or CR CR LF when
-// the firmware uses the "A" response-format setting. Numeric fields are
-// fixed-precision decimals, but this package parses them tolerantly: leading
-// zeros and variable integer widths are accepted, matching the manual's
-// examples and the A/non-A readback difference (e.g. "V05.00" vs "V5.00").
+// the firmware uses the "A" response-format setting; hardware observations
+// showed A mode with CR CR LF and non-A mode with CR LF, while both emitted a
+// leading-zero voltage field (V05.00). Numeric fields are fixed-precision
+// decimals, and this package parses them tolerantly: leading zeros, variable
+// integer widths and both 6/7-digit Q forms are accepted.
 package protocol
 
 import (
@@ -242,7 +243,8 @@ func SetCurrentLimit(ma int) string { return "SI " + formatScaled(ma, 3, 2, 0) +
 // SetPowerLimit encodes SP <xxx> for an integer watt value.
 func SetPowerLimit(w int) string { return fmt.Sprintf("SP %03d\r", w) }
 
-// VoltageUp/Down encode SV+ / SV- (1 V coarse or 1 mV fine step).
+// VoltageUp/Down encode SV+ / SV- (1 V coarse; fine mode observed as 10 mV
+// on hardware/manual examples, not the manual prose's 1 mV).
 func VoltageUp() string   { return "SV+\r" }
 func VoltageDown() string { return "SV-\r" }
 
@@ -250,7 +252,8 @@ func VoltageDown() string { return "SV-\r" }
 func VoltageLimitUp() string   { return "SU+\r" }
 func VoltageLimitDown() string { return "SU-\r" }
 
-// CurrentLimitUp/Down encode SI+ / SI- (10 mA coarse or 1 mA fine step).
+// CurrentLimitUp/Down encode SI+ / SI- (100 mA coarse; fine mode observed as
+// 10 mA on hardware/manual examples, not the manual prose's 1 mA).
 func CurrentLimitUp() string   { return "SI+\r" }
 func CurrentLimitDown() string { return "SI-\r" }
 
@@ -320,8 +323,8 @@ func pow10(n int) int {
 
 // ------------------------------------------------------------- terminators
 
-// StripTerminator validates and removes a response terminator. Firmware can
-// use CR LF or, with the "A" format setting, CR CR LF.
+// StripTerminator validates and removes a response terminator. Hardware
+// returned CR CR LF in the "A" format setting and CR LF in non-A format.
 func StripTerminator(line string) (string, error) {
 	switch {
 	case strings.HasSuffix(line, "\r\r\n"):
@@ -410,8 +413,9 @@ func (p *scanner) intValue(letter byte, minWidth, maxWidth int) (int, error) {
 //	Vvv.vvAa.aaaWwww.wUuuIi.iiPpppFf1f2f3f4f5f6
 //
 // Leading zeros in the integer part and non-padded integer widths are both
-// accepted, covering the A/non-A readback difference and varying firmware
-// widths.
+// accepted, covering hardware formatting quirks and varying firmware widths.
+// Hardware returned a leading-zero V05.00 in both A and non-A formats, so the
+// A/non-A difference is the terminator (CR CR LF vs CR LF), not the V field.
 func ParseStatus(reply string) (Status, error) {
 	p := &scanner{s: reply}
 	s := Status{Reply: reply}
@@ -472,8 +476,9 @@ func ParseFlags(reply string) (Flags, error) {
 	}, nil
 }
 
-// ParseVoltage parses a V reply: Vvv.vv (leading zero optional, e.g. V05.00
-// or V5.00 on non-A firmware).
+// ParseVoltage parses a V reply: Vvv.vv. Leading zeros and variable integer
+// widths are accepted (hardware returned V05.00 in both formats; the manual's
+// V5.00 non-A example is also accepted).
 func ParseVoltage(reply string) (float64, error) {
 	return parseOnlyFloat(reply, 'V', 2, 2)
 }
@@ -508,8 +513,8 @@ func ParseCurrentLimit(reply string) (float64, error) {
 	return parseOnlyFloat(reply, 'I', 2, 2, 3)
 }
 
-// ParsePowerLimit parses a P reply: Pppp (1-3 digits, zero-padded in the
-// manual's examples).
+// ParsePowerLimit parses a P reply: Pppp (1-3 digits; the manual shows
+// zero-padded P050, hardware also returned unpadded P1/P10).
 func ParsePowerLimit(reply string) (int, error) {
 	p := &scanner{s: reply}
 	v, err := p.intValue('P', 1, 3)
@@ -522,12 +527,14 @@ func ParsePowerLimit(reply string) (int, error) {
 	return v, nil
 }
 
-// ParseOffsetPlus parses a B reply: Bbbb (100..150 percent).
+// ParseOffsetPlus parses a B reply: Bbbb (100..150 percent; 1-3 digits
+// accepted, hardware returned B100/101).
 func ParseOffsetPlus(reply string) (int, error) {
 	return parseOffset(reply, 'B', 100, 150)
 }
 
-// ParseOffsetMinus parses a D reply: Dddd (50..100 percent).
+// ParseOffsetMinus parses a D reply: Dddd/D50 (50..100 percent; hardware
+// returned unpadded D50 below 100).
 func ParseOffsetMinus(reply string) (int, error) {
 	return parseOffset(reply, 'D', 50, 100)
 }
@@ -551,8 +558,8 @@ func parseOffset(reply string, letter byte, min, max int) (int, error) {
 }
 
 // ParseOffsetStatus parses a Q reply. The manual documents Q plus 6 digits
-// (q1=-%, q2=+%, q3-q6 unused), but hardware returned Q0000000 (7 digits);
-// both widths are accepted and q1/q2 are the first two digits.
+// (q1=-%, q2=+%, q3-q6 unused), but hardware returned Q0000000 (Q plus 7
+// digits); both widths are accepted and q1/q2 are the first two digits.
 func ParseOffsetStatus(reply string) (minus, plus bool, err error) {
 	if (len(reply) != 7 && len(reply) != 8) || reply[0] != 'Q' {
 		return false, false, fmt.Errorf("offset status reply %q: want Q followed by 6 or 7 digits", reply)

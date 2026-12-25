@@ -21,7 +21,8 @@ const (
 	// 0.21 s on the wire) plus device processing.
 	DefaultTimeout = 2 * time.Second
 	// outputOffSettle is how long a real PSP-2010 takes to reflect KOD in the
-	// net status flag (observed 0.3-0.4 s).
+	// net status flag (observed ~0.3-0.5 s; KOE can be ignored while residual
+	// current readback remains, cleared by a second KOD).
 	outputOffSettle = 500 * time.Millisecond
 	// maxReplyBytes bounds a response line; valid replies are < 64 bytes.
 	maxReplyBytes = 256
