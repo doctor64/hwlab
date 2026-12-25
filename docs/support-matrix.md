@@ -644,7 +644,7 @@ Code, fixtures and passing tests are not hardware validation.
   |---|---|---|
   | PowerSource.status (L query: readback, limits, flags, raw reply) | REAL_HW_VERIFIED | real PSP-2010: L/V/I/U/P/F replies in A format (CR CR LF) and after URPSP2 in non-A (CR LF); leading-zero V05.00 appears in both; relay bit f1 0=off 1=on in both L and F verified by KOE/KOD |
   | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | REAL_HW_VERIFIED | real PSP-2010: SV/SU/SI/SP accepted and echoed in L; SU and SI adjust P, SP adjusts I observed across coupling matrix; SI 1.105 rounded to I1.11; SI 10.00 came back I9.99; SI 0.005 -> I0.01/P0; SIM/SPM/SP 200 observed 199 W |
-  | PowerSource.set_output (KOE/KOD) | REAL_HW_VERIFIED | real PSP-2010: KOE visible on immediate status query; KOD flag off after 500 ms settle; residual current readback (~0.01 A) after first KOD makes KOE ignored until a second KOD clears it; set_output verifies state with retries and clears residual current; off_on_close close/reopen left output off; KO toggled with 900 ms spacing |
+  | PowerSource.set_output (KOE/KOD) | REAL_HW_VERIFIED | real PSP-2010: KOE visible on immediate status query; KOD flag off after 500 ms settle; residual current readback (~0.01 A) after first KOD makes KOE ignored until a second KOD clears it; set_output verifies state with retries and clears residual current; off_on_close verifies/clears output before closing and reports MAY STILL BE ON if unconfirmed; hardware close/reopen showed A0.000; KO toggled with 900 ms spacing |
 
 - verified:
   - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay
@@ -665,7 +665,7 @@ Code, fixtures and passing tests are not hardware validation.
   - control-only MVP: no readback capture stream or timeline measurements (status is a one-shot snapshot)
   - no offset, step-mode, increment, max-limit, KO or EEP methods exposed yet (codec verified on hardware)
   - 2400 baud: each L exchange takes 279-293 ms measured
-  - KOD off transition takes ~0.3-0.5 s and can leave ~0.01 A current readback; KOE is ignored until a second KOD clears residual current; set_output verifies/retries
+  - KOD off transition takes ~0.3-0.5 s and can leave ~0.01 A current readback; KOE is ignored until a second KOD clears residual current; set_output and off_on_close verify state with retries, close reports MAY STILL BE ON if unconfirmed
   - KF/KN fine-step flag visible after ~700 ms; KO needs ~900 ms spacing; rapid remote commands can be dropped (one offset step lost at 150-300 ms spacing)
   - V reports the voltage value/clamped setpoint even while output is off
   - A and non-A replies both keep the leading-zero V05.00; manual leading-zero format indicator is unreliable

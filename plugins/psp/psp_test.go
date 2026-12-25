@@ -1325,3 +1325,91 @@ func TestSetOutputClearsResidualOffBeforeRetryKOE(t *testing.T) {
 	}
 	_ = p.CloseDevice(context.Background(), "psu")
 }
+
+func TestOffOnCloseVerifiesOutputOffAndClearsResidual(t *testing.T) {
+	status := func(on bool, current string) string {
+		flags := "000010"
+		if on {
+			flags = "100010"
+		}
+		return "V05.00A" + current + "W000.0U20I10.00P200F" + flags + "\r\n"
+	}
+	var mu sync.Mutex
+	outputOn := true
+	current := "0.000"
+	sp := &scriptedPort{
+		reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return status(outputOn, current)
+		},
+		afterWrite: func(cmd string) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch cmd {
+			case "KOD":
+				if outputOn {
+					outputOn = false
+					current = "0.010" // first KOD leaves residual current readback
+				} else if current != "0.000" {
+					current = "0.000" // second KOD clears it
+				}
+			}
+		},
+	}
+	p := pluginWithPort(sp)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0, "off_on_close": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatalf("off_on_close with residual current: %v", err)
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	closes := sp.closeCount
+	sp.mu.Unlock()
+	want := []string{"L", "KOD", "L", "KOD", "L"}
+	if strings.Join(writes, "|") != strings.Join(want, "|") {
+		t.Errorf("writes = %v, want %v", writes, want)
+	}
+	if closes != 1 {
+		t.Errorf("close count = %d, want 1", closes)
+	}
+}
+
+func TestOffOnCloseReportsUnconfirmedOff(t *testing.T) {
+	calls := 0
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd != "L" {
+			return ""
+		}
+		calls++
+		if calls == 1 {
+			return "V05.00A0.000W000.0U20I10.00P200F100010\r\n" // probe
+		}
+		return "BAD\r\n"
+	}}
+	p := pluginWithPort(sp)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0, "off_on_close": true}); err != nil {
+		t.Fatal(err)
+	}
+	err := p.CloseDevice(ctx, "psu")
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "MAY STILL BE ON") || !strings.Contains(err.Error(), "off_on_close") {
+		t.Errorf("CloseDevice err = %v", err)
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	closes := sp.closeCount
+	sp.mu.Unlock()
+	if len(writes) < 2 || writes[len(writes)-2] != "KOD" {
+		t.Errorf("writes = %v, want a KOD before the status query", writes)
+	}
+	if closes != 1 {
+		t.Errorf("close count = %d, want 1", closes)
+	}
+}

@@ -139,6 +139,12 @@ func (d *device) execute(command string) (protocol.Status, error) {
 func (d *device) setOutput(on bool) (protocol.Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.setOutputLocked(on)
+}
+
+// setOutputLocked is setOutput with d.mu held; close uses it to verify the
+// output is off before releasing the port.
+func (d *device) setOutputLocked(on bool) (protocol.Status, error) {
 	cmd := protocol.OutputOff()
 	target := "off"
 	if on {
@@ -272,19 +278,15 @@ func (d *device) queryLocked(command string) (string, error) {
 func (d *device) close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	var offErr error
+	var offErr, closeErr error
 	if d.offOnClose {
-		offErr = d.writeLocked(protocol.OutputOff())
-		if offErr == nil {
-			// KOD takes ~0.3-0.4 s to switch the output off; wait before
-			// Close drops the line so the unit is really off before the
-			// port disappears.
-			time.Sleep(outputOffSettle)
+		if _, err := d.setOutputLocked(false); err != nil {
+			offErr = fmt.Errorf("off_on_close: output off not confirmed (MAY STILL BE ON): %w", err)
 		}
 	}
-	closeErr := d.port.Close()
+	closeErr = d.port.Close()
 	if closeErr != nil {
-		return closeErr
+		return errors.Join(offErr, fmt.Errorf("close port: %w", closeErr))
 	}
 	return offErr
 }

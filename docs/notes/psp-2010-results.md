@@ -49,7 +49,9 @@ switched KOE/KOD and verified `off_on_close`.
   with `output_on=false`; a `KOE` sent in that state was ignored, while a
   second `KOD` cleared the readback to `0.000` and the next `KOE` worked. The
   plugin's `set_output` verification detects residual current, clears it with
-  a second `KOD`, and retries `KOE`.
+  a second `KOD`, and retries `KOE`. `off_on_close` uses the same verification
+  before closing and returns `MAY STILL BE ON` if off cannot be confirmed;
+  hardware close/reopen then reported `A0.000` (no residual).
 - **First probe glitch**: the first `L` after a fresh adapter open once returned
   a reply with its first field corrupted; immediate retries were clean. The
   read-only probe now retries `L` up to 3 times at open.

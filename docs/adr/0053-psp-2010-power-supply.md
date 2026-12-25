@@ -126,9 +126,11 @@ checks. The plugin probes by sending `L\r` and requires a strictly parseable
   Experiments configure voltage/limits first, then `set_output`.
 - `CloseDevice` never changes output by default, so a transient
   `hwlab invoke psp/psu PowerSource.set_output on=true` persists. Experiments
-  can set `off_on_close: true`; close sends `KOD` and waits 500 ms before
-  closing the port. Hardware showed the output-off status flag changes only
-  ~0.3–0.4 s after `KOD`.
+  can set `off_on_close: true`; close then verifies the output is off using the
+  same KOD/residual-current retry logic as `set_output`, before closing the
+  port. If off cannot be confirmed, it still closes the port but returns an
+  error containing `MAY STILL BE ON`. Hardware showed the output-off status
+  flag changes only ~0.3–0.4 s after `KOD`.
 - Hardware also showed that after a first `KOD` the current readback can stay
   ~0.009–0.011 A with `output_on=false`, and `KOE` is ignored in that state
   until a second `KOD` clears it to `0.000`. `set_output` verifies the requested
