@@ -1867,6 +1867,52 @@ func TestSetOutputHonorsContextCancelDuringSettle(t *testing.T) {
 	_ = p.CloseDevice(context.Background(), "psu")
 }
 
+func TestDeviceConvenienceHelpers(t *testing.T) {
+	f := newFakePSP()
+	e := Entry{ID: "psu", Source: "fake", Fake: true, Baud: 2400}
+	opts := defaultOptions(e)
+	d, err := openDevice(func(Entry, string, int) (Port, error) { return f, nil }, e, opts)
+	if err != nil {
+		t.Fatalf("openDevice: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	st, err := d.execute(protocol.SetVoltage(5000))
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if st.VoltageV != 5.0 || st.VoltageLimitV != 20 {
+		t.Errorf("after set voltage: voltage=%.2f limit=%d, want 5.00/20", st.VoltageV, st.VoltageLimitV)
+	}
+
+	st, err = d.executeCtx(context.Background(), protocol.SetCurrentLimit(250))
+	if err != nil {
+		t.Fatalf("executeCtx: %v", err)
+	}
+	if st.CurrentLimitA != 0.25 {
+		t.Errorf("after set current limit: current limit=%.2f, want 0.25", st.CurrentLimitA)
+	}
+
+	st, err = d.setOutput(true)
+	if err != nil {
+		t.Fatalf("setOutput(true): %v", err)
+	}
+	if !st.OutputOn {
+		t.Error("setOutput(true) status output_on = false")
+	}
+	st, err = d.setOutput(false)
+	if err != nil {
+		t.Fatalf("setOutput(false): %v", err)
+	}
+	if st.OutputOn {
+		t.Error("setOutput(false) status output_on = true")
+	}
+}
+
 func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
 	t.Helper()
 	s, err := structpb.NewStruct(m)
