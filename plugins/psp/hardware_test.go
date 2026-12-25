@@ -50,6 +50,18 @@ func hwEnvInt(t *testing.T, key string, def int) int {
 	return n
 }
 
+func hwHostEntries(t *testing.T) []Entry {
+	t.Helper()
+	entries, err := parseHosts(os.Getenv(HostsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
+	}
+	return entries
+}
+
 func hwDevice(t *testing.T) (*Plugin, string, map[string]any) {
 	t.Helper()
 	p := New()
@@ -222,10 +234,7 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 // them as PowerSource methods. It closes with off_on_close set.
 func hwRawDevice(t *testing.T) (*device, protocol.Profile) {
 	t.Helper()
-	entries := parseHosts(os.Getenv(HostsEnv))
-	if len(entries) == 0 {
-		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
-	}
+	entries := hwHostEntries(t)
 	want := os.Getenv("HWLAB_PSP_DEVICE")
 	var e Entry
 	found := false
@@ -993,10 +1002,7 @@ func TestHardwarePSPResponseFormat(t *testing.T) {
 // TestHardwarePSP9600Baud probes optional 9600 baud operation. Unsupported
 // firmware is skipped and documented; the port is reopened at 2400 afterwards.
 func TestHardwarePSP9600Baud(t *testing.T) {
-	entries := parseHosts(os.Getenv(HostsEnv))
-	if len(entries) == 0 {
-		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
-	}
+	entries := hwHostEntries(t)
 	e := entries[0]
 	opts := defaultOptions(e)
 	opts.baud = 9600
@@ -1149,10 +1155,7 @@ func TestHardwarePSPUnplugReplugProbe(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_UNPLUG") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_UNPLUG=1 to run the interactive unplug/replug probe")
 	}
-	entries := parseHosts(os.Getenv(HostsEnv))
-	if len(entries) == 0 {
-		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
-	}
+	entries := hwHostEntries(t)
 	e := entries[0]
 	p := New()
 	ctx := context.Background()
@@ -1300,10 +1303,7 @@ func TestHardwarePSPFormatRestoreA(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")
 	}
-	entries := parseHosts(os.Getenv(HostsEnv))
-	if len(entries) == 0 {
-		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
-	}
+	entries := hwHostEntries(t)
 	e := entries[0]
 	port, err := OpenPort(e.Path, e.Baud)
 	if err != nil {

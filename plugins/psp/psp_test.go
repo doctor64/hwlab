@@ -93,7 +93,10 @@ func TestInfo(t *testing.T) {
 }
 
 func TestParseHosts(t *testing.T) {
-	got := parseHosts(" psu=/dev/ttyUSB0, bench=/dev/ttyUSB1@9600 , bad=, =x, noeq, x=/dev/tty2@nope, y=/dev/tty3@0")
+	got, err := parseHosts(" psu=/dev/ttyUSB0, bench=/dev/ttyUSB1@9600 , x=/dev/tty2@nope")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 3 {
 		t.Fatalf("entries = %+v", got)
 	}
@@ -106,6 +109,20 @@ func TestParseHosts(t *testing.T) {
 	// "@" without a numeric suffix is part of the path.
 	if got[2].ID != "x" || got[2].Path != "/dev/tty2@nope" || got[2].Baud != 2400 {
 		t.Errorf("entry 2 = %+v", got[2])
+	}
+
+	// Malformed entries are reported instead of silently disappearing.
+	got, err = parseHosts("psu=/dev/ttyUSB0, bad=, =x, noeq, x=/dev/tty2, y=/dev/tty3@0, z=/dev/tty4@20000000")
+	if err == nil {
+		t.Fatal("malformed entries were silently skipped")
+	}
+	for _, want := range []string{"bad=", "=x", "noeq", "/dev/tty3@0", "/dev/tty4@20000000"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if n := len(got); n != 2 {
+		t.Errorf("valid entries retained = %d (%+v), want 2", n, got)
 	}
 }
 
@@ -2113,4 +2130,14 @@ func TestSetpointVerificationRetriesAndFails(t *testing.T) {
 		t.Errorf("stale status err = %v", err)
 	}
 	_ = p2.CloseDevice(context.Background(), "psu")
+}
+
+func TestNewInvalidHostsEnvReportsSkippedEntries(t *testing.T) {
+	t.Setenv(HostsEnv, "psu=/dev/ttyUSB0,broken,y=/dev/ttyUSB1@0")
+	t.Setenv(FakeEnv, "0")
+	_, err := New().ListDevices(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "invalid entries") ||
+		!strings.Contains(err.Error(), "broken") || !strings.Contains(err.Error(), "/dev/ttyUSB1@0") {
+		t.Errorf("ListDevices with invalid hosts err = %v", err)
+	}
 }

@@ -76,12 +76,18 @@ Serial ports are never probed unless configured, matching `scpi`/`modbus`:
 sending `L` to an unknown serial device can disturb it.
 
 - `HWLAB_PSP_HOSTS` lists supplies as comma-separated `name=port[@baud]`
-  (default 2400, 8N1, no flow control), e.g. `psu=/dev/ttyUSB0`.
+  (default 2400, 8N1, no flow control), e.g. `psu=/dev/ttyUSB0`. Malformed
+  entries are not silently dropped: parsing returns an error listing every
+  skipped entry while keeping valid entries for diagnostics.
 - `OpenDevice` accepts `path`/`port`, `baud`, `model` (`psp-2010` default,
   `psp-405`, `psp-603`), `timeout_ms`, `dtr` and `off_on_close` (default
-  false). `dtr` is the explicit desired level of the DTR modem line: default
-  true asserts it, false deasserts it (both call `SetDTR`); pseudo-terminal
-  paths such as `/dev/pts/N` have no modem lines and skip the DTR ioctl.
+  false). Example config:
+  `{"port":"/dev/ttyUSB0","baud":2400,"model":"psp-2010","timeout_ms":2000,"dtr":true,"off_on_close":false}`.
+  `dtr` is the explicit desired level of the DTR modem line: default true
+  asserts it, false deasserts it (both call `SetDTR`); pseudo-terminal paths
+  such as `/dev/pts/N` have no modem lines and skip the DTR ioctl.
+  `off_on_close: true` sends `KOD` and verifies `output_on=false` before
+  closing (returning `MAY STILL BE ON` if unconfirmed).
 - `HWLAB_PSP_FAKE=1` adds a synthetic device (`fake-psp`) for demos/tests.
   It models the hardware-observed protocol quirks (A-format CR CR LF, V
   readback of the clamped setpoint while off, SU/SI/SP coupling, SI/SP

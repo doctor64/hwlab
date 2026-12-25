@@ -77,7 +77,10 @@ type options struct {
 // New returns the plugin for the supplies configured in the environment.
 func New() *Plugin {
 	return NewWith(func() ([]Entry, error) {
-		es := parseHosts(os.Getenv(HostsEnv))
+		es, err := parseHosts(os.Getenv(HostsEnv))
+		if err != nil {
+			return nil, err
+		}
 		if v := os.Getenv(FakeEnv); v != "" && v != "0" {
 			es = append(es, Entry{ID: FakeID, Source: "fake", Fake: true, Baud: DefaultBaud})
 		}
@@ -113,10 +116,11 @@ func defaultOpen(e Entry, path string, baud int) (Port, error) {
 	return OpenPort(path, baud)
 }
 
-func parseHosts(v string) []Entry {
+func parseHosts(v string) ([]Entry, error) {
 	var out []Entry
-	for _, kv := range strings.Split(v, ",") {
-		kv = strings.TrimSpace(kv)
+	var skipped []string
+	for _, raw := range strings.Split(v, ",") {
+		kv := strings.TrimSpace(raw)
 		if kv == "" {
 			continue
 		}
@@ -124,6 +128,7 @@ func parseHosts(v string) []Entry {
 		name = strings.TrimSpace(name)
 		rest = strings.TrimSpace(rest)
 		if !ok || name == "" || rest == "" {
+			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud])", kv))
 			continue
 		}
 		baud := DefaultBaud
@@ -131,6 +136,7 @@ func parseHosts(v string) []Entry {
 		if idx := strings.LastIndex(rest, "@"); idx > 0 {
 			if b, err := strconv.Atoi(rest[idx+1:]); err == nil {
 				if b < 1 || b > 12_000_000 {
+					skipped = append(skipped, fmt.Sprintf("%q (baud %d outside 1..12000000)", kv, b))
 					continue
 				}
 				baud = b
@@ -138,11 +144,15 @@ func parseHosts(v string) []Entry {
 			}
 		}
 		if path == "" {
+			skipped = append(skipped, fmt.Sprintf("%q (missing port)", kv))
 			continue
 		}
 		out = append(out, Entry{ID: name, Path: path, Baud: baud, Source: "env"})
 	}
-	return out
+	if len(skipped) > 0 {
+		return out, fmt.Errorf("%s: invalid entries: %s", HostsEnv, strings.Join(skipped, "; "))
+	}
+	return out, nil
 }
 
 func caps() []*pluginv1.Capability {
