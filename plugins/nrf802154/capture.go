@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/faronov/hwlab/internal/decode"
 	"github.com/faronov/hwlab/internal/pcap"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/pkg/pluginsdk"
@@ -283,8 +284,7 @@ func (c *capture) decode() {
 		if s.Frame < 1 || s.Frame > len(c.tsList) || strings.HasPrefix(s.Info, "Ack") {
 			continue
 		}
-		layers := strings.Split(s.Protocols, ":")
-		top := layers[len(layers)-1]
+		top := decode.ProtocolName(s.Protocols)
 		fields, _ := structpb.NewStruct(map[string]any{"frame": float64(s.Frame), "layers": s.Protocols})
 		evs = append(evs, &pluginv1.Event{TimestampNs: c.tsList[s.Frame-1], StreamId: packetStream, Payload: &pluginv1.Event_Decoded{
 			Decoded: &pluginv1.DecodedProtocolEvent{Protocol: top, Summary: s.Info, Fields: fields}}})

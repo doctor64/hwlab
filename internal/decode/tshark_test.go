@@ -46,3 +46,21 @@ func TestUnavailable(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestProtocolNameSkipsGenericLayers(t *testing.T) {
+	tests := map[string]string{
+		"wpan:wpan-tap:zbee_nwk:zbee_aps":      "zbee_aps",
+		"wpan:wpan-tap:zbee_nwk:zbee_aps:data": "zbee_aps",
+		"wpan-tap:lwm:data":                    "lwm",
+		"wpan:wpan-tap":                        "wpan",
+		"wpan-tap":                             "wpan-tap",
+		"data":                                 "data",
+		"wpan:::data":                          "wpan",
+		"":                                     "",
+	}
+	for protocols, want := range tests {
+		if got := ProtocolName(protocols); got != want {
+			t.Errorf("ProtocolName(%q) = %q, want %q", protocols, got, want)
+		}
+	}
+}

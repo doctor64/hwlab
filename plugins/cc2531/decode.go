@@ -3,7 +3,6 @@ package cc2531
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -34,7 +33,7 @@ func (p *Plugin) decodePcap(ctx context.Context, args map[string]any) (map[strin
 	layers := map[string]any{}
 	var rows []any
 	for i, s := range sums {
-		top := s.Protocols[strings.LastIndexByte(s.Protocols, ':')+1:]
+		top := decode.ProtocolName(s.Protocols)
 		n, _ := layers[top].(float64)
 		layers[top] = n + 1
 		if i < limit {

@@ -21,13 +21,15 @@ import (
 
 func testTshark() *decode.Tshark {
 	return &decode.Tshark{Path: "/usr/bin/tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps\tZCL: Report\n"), nil
+		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps:data\tZCL: Report\n"), nil
 	}}
 }
 
 func TestTsharkStatusAndDecodePcap(t *testing.T) {
 	p := NewWith(func() []Entry { return []Entry{testEntry()} }, nil)
-	p.dec = testTshark()
+	p.dec = &decode.Tshark{Path: "/usr/bin/tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps:data\tZCL: Report\n4\t0.3\twpan-tap:lwm:data\tLwMesh ACK\n"), nil
+	}}
 	resp, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "tshark_status"})
 	if err != nil {
 		t.Fatal(err)
@@ -42,12 +44,17 @@ func TestTsharkStatusAndDecodePcap(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = resp.GetResult().AsMap()
-	if m["frames"].(float64) != 3 || len(m["packets"].([]any)) != 3 || m["truncated"] != false {
+	if m["frames"].(float64) != 4 || len(m["packets"].([]any)) != 4 || m["truncated"] != false {
 		t.Fatalf("decode result = %v", m)
 	}
 	layers := m["top_layer_counts"].(map[string]any)
-	if layers["zbee_nwk"].(float64) != 1 || layers["zbee_aps"].(float64) != 1 || layers["wpan-tap"].(float64) != 1 {
-		t.Fatalf("layers = %v", layers)
+	for _, want := range []string{"wpan", "zbee_nwk", "zbee_aps", "lwm"} {
+		if layers[want].(float64) != 1 {
+			t.Fatalf("layers = %v, want one %q", layers, want)
+		}
+	}
+	if layers["data"] != nil || layers["wpan-tap"] != nil {
+		t.Fatalf("generic layers leaked into histogram: %v", layers)
 	}
 
 	args, _ = structpb.NewStruct(map[string]any{"path": "x.pcapng", "limit": 1.0})
@@ -103,7 +110,7 @@ func TestCaptureDecodesEventsWhenTsharkIsAvailable(t *testing.T) {
 		}
 	}
 	p := simPlugin(s)
-	output := []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps\tZCL: Report\n")
+	output := []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps:data\tZCL: Report\n")
 	p.dec = &decode.Tshark{Path: "/usr/bin/tshark", Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		path := args[1] // -r <path>
 		f, err := os.Open(path)

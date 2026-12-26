@@ -197,7 +197,7 @@ func TestCaptureProducesTimelineEventsAndPcapng(t *testing.T) {
 func TestCaptureEmitsDecodedEventsWhenTsharkIsAvailable(t *testing.T) {
 	sim := protocol.NewSim(simFrames()...)
 	tshark := &decode.Tshark{Path: "tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps\tZCL: Report\n"), nil
+		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps:data\tZCL: Report\n"), nil
 	}}
 	p := simPlugin(sim, tshark)
 	sink := pluginsdk.NewTestSink(256)
@@ -365,7 +365,7 @@ func TestScanHonoursCancellation(t *testing.T) {
 
 func TestTsharkStatusAndDecodePcap(t *testing.T) {
 	p := NewWith(infos(), nil, &decode.Tshark{Path: "/usr/bin/tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData\n"), nil
+		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk:data\tData\n"), nil
 	}})
 	resp, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "tshark_status"})
 	if err != nil || resp.GetResult().AsMap()["available"] != true {
@@ -377,7 +377,8 @@ func TestTsharkStatusAndDecodePcap(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := resp.GetResult().AsMap()
-	if m["frames"].(float64) != 2 || m["top_layer_counts"].(map[string]any)["zbee_nwk"].(float64) != 1 {
+	layers := m["top_layer_counts"].(map[string]any)
+	if m["frames"].(float64) != 2 || layers["zbee_nwk"].(float64) != 1 || layers["wpan"].(float64) != 1 || layers["data"] != nil {
 		t.Errorf("decode result = %v", m)
 	}
 }
