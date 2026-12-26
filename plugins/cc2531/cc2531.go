@@ -11,8 +11,11 @@ package cc2531
 import (
 	"context"
 	"fmt"
+	"maps"
+	"math"
 	"sort"
 	"strconv"
+	"sync"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,6 +23,7 @@ import (
 	"github.com/faronov/hwlab/internal/progarg"
 	"github.com/faronov/hwlab/internal/usb"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
+	"github.com/faronov/hwlab/plugins/cc2531/protocol"
 )
 
 // USB identity of the CC2531 sniffer dongle. Both TI Packet Sniffer and
@@ -54,6 +58,10 @@ type Opener func(e Entry, iface int, opt usb.OpenOptions) (usb.Port, error)
 type Plugin struct {
 	list Lister
 	open Opener
+
+	mu   sync.Mutex
+	cfg  map[string]map[string]any
+	busy map[string]bool
 }
 
 // New returns the plugin for the host's CC2531 dongles.
@@ -63,7 +71,10 @@ func New() *Plugin {
 
 // NewWith injects enumeration and interface opening (tests).
 func NewWith(l Lister, o Opener) *Plugin {
-	return &Plugin{list: l, open: o}
+	return &Plugin{
+		list: l, open: o,
+		cfg: map[string]map[string]any{}, busy: map[string]bool{},
+	}
 }
 
 func defaultOpen(e Entry, iface int, opt usb.OpenOptions) (usb.Port, error) {
@@ -191,13 +202,102 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 	return out, nil
 }
 
-// OpenDevice implements pluginsdk.Plugin.
-func (p *Plugin) OpenDevice(context.Context, string, map[string]any) error {
-	return status.Error(codes.Unimplemented, "cc2531 device opening is not implemented yet")
+// ValidateChannel checks an IEEE 802.15.4 2.4 GHz channel number from plugin
+// configuration.
+func ValidateChannel(v any) (int, error) {
+	bad := fmt.Errorf("channel must be an integer in [%d,%d]", protocol.MinChannel, protocol.MaxChannel)
+	var ch int
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || x != math.Trunc(x) || x < float64(protocol.MinChannel) || x > float64(protocol.MaxChannel) {
+			return 0, bad
+		}
+		ch = int(x)
+	case int:
+		ch = x
+	case int32:
+		ch = int(x)
+	case int64:
+		if x < int64(protocol.MinChannel) || x > int64(protocol.MaxChannel) {
+			return 0, fmt.Errorf("channel %d out of range [%d,%d]", x, protocol.MinChannel, protocol.MaxChannel)
+		}
+		ch = int(x)
+	default:
+		return 0, bad
+	}
+	if ch < protocol.MinChannel || ch > protocol.MaxChannel {
+		return 0, fmt.Errorf("channel %d out of range [%d,%d]", ch, protocol.MinChannel, protocol.MaxChannel)
+	}
+	return ch, nil
 }
 
-// CloseDevice implements pluginsdk.Plugin.
-func (p *Plugin) CloseDevice(context.Context, string) error { return nil }
+func validateConfig(cfg map[string]any) (int, bool, error) {
+	ch := 0
+	if v, ok := cfg["channel"]; ok {
+		var err error
+		if ch, err = ValidateChannel(v); err != nil {
+			return 0, false, err
+		}
+	}
+	wantDec := true
+	if v, ok := cfg["decode"]; ok {
+		b, ok := v.(bool)
+		if !ok {
+			return 0, false, fmt.Errorf("decode must be a boolean")
+		}
+		wantDec = b
+	}
+	return ch, wantDec, nil
+}
+
+// OpenDevice implements pluginsdk.Plugin; it validates configuration only and
+// never touches the device.
+func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
+	if _, _, err := validateConfig(cfg); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg[id] = maps.Clone(cfg)
+	return nil
+}
+
+// CloseDevice implements pluginsdk.Plugin; it clears configuration without
+// sending anything to the device.
+func (p *Plugin) CloseDevice(_ context.Context, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.cfg, id)
+	return nil
+}
+
+func (p *Plugin) acquire(id string) (func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.busy[id] {
+		return nil, status.Errorf(codes.FailedPrecondition, "%q is already in use by another capture or scan", id)
+	}
+	p.busy[id] = true
+	return func() {
+		p.mu.Lock()
+		delete(p.busy, id)
+		p.mu.Unlock()
+	}, nil
+}
+
+func (p *Plugin) resolve(id string) (Entry, error) {
+	if p.list != nil {
+		for _, e := range p.list() {
+			if e.ID == id {
+				if e.Firmware != FirmwareTI {
+					return Entry{}, status.Errorf(codes.FailedPrecondition, "CC2531 %q reports firmware %q; TI Packet Sniffer firmware is required for capture", id, e.Firmware)
+				}
+				return e, nil
+			}
+		}
+	}
+	return Entry{}, status.Errorf(codes.NotFound, "CC2531 sniffer %q is not connected; check `hwlab devices`", id)
+}
 
 // Invoke implements pluginsdk.Plugin.
 func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {

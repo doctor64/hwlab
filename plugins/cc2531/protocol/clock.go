@@ -16,9 +16,10 @@ const (
 	TickWrapNs     = int64(134_217_728_000)
 
 	// Clock reporting strings shared by capture metadata.
-	ClockSource       = "device timer (1/32 us ticks), mapped by minimum-offset estimator"
-	ClockResolutionNs = 31.25
-	ClockNote         = "relative timing between frames is device-timer accurate; absolute alignment is late by the unknown minimum USB transit latency"
+	ClockSource          = "device timer (1/32 us ticks), mapped by minimum-offset estimator"
+	ClockResolutionNs    = 31.25
+	ClockResolutionIntNs = 31 // 31.25 ns rounded for integer ClockInfo fields
+	ClockNote            = "relative timing between frames is device-timer accurate; absolute alignment is late by the unknown minimum USB transit latency"
 )
 
 // TicksToNs converts 1/32 µs device ticks to nanoseconds, rounding to the

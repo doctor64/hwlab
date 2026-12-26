@@ -285,3 +285,16 @@ func (d *Device) Close(ctx context.Context) error {
 
 // Started reports whether the receiver is active.
 func (d *Device) Started() bool { return d.started }
+
+// ReadBufferSize is the maximum bytes requested from one bulk IN transfer.
+const ReadBufferSize = 4096
+
+// Read performs one bulk IN transfer from the descriptor's bulk IN endpoint.
+// The caller handles usb.ErrTimeout and cancellation. Read is added for the
+// capture worker; control operations are not safe concurrently with it.
+func (d *Device) Read(ctx context.Context, timeout time.Duration) ([]byte, error) {
+	if d.BulkIn == 0 {
+		return nil, fmt.Errorf("cc2531: bulk IN endpoint is not configured")
+	}
+	return d.port.BulkIn(ctx, d.BulkIn, ReadBufferSize, timeout)
+}
