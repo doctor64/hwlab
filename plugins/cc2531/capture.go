@@ -175,8 +175,11 @@ func (c *capture) run(ctx context.Context) {
 	if st.BadCRC > 0 {
 		c.emitLog("warn", fmt.Sprintf("%d captured frames had the CRC-OK bit clear", st.BadCRC))
 	}
-	c.finishFile()
+	// Flush complete pcapng blocks before decoding; the interface statistics
+	// block is appended afterwards so its comment includes the decode status.
+	c.flushFile()
 	c.decode()
+	c.finishFile()
 	c.buildResult()
 }
 
@@ -335,6 +338,17 @@ func (c *capture) artifactMeta() map[string]string {
 		meta["decode"] = c.decMeta
 	}
 	return meta
+}
+
+// flushFile makes the pcapng blocks written so far visible on disk so tshark
+// can read the capture before the final interface statistics block is appended.
+func (c *capture) flushFile() {
+	if c.file == nil || c.writeErr != nil {
+		return
+	}
+	if err := c.buf.Flush(); err != nil {
+		c.writeErr = err
+	}
 }
 
 func (c *capture) finishFile() {

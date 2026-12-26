@@ -2,6 +2,8 @@ package cc2531
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/faronov/hwlab/internal/decode"
+	"github.com/faronov/hwlab/internal/pcap"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/pkg/pluginsdk"
 	"github.com/faronov/hwlab/plugins/cc2531/protocol"
@@ -100,7 +103,23 @@ func TestCaptureDecodesEventsWhenTsharkIsAvailable(t *testing.T) {
 		}
 	}
 	p := simPlugin(s)
-	p.dec = testTshark()
+	output := []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps\tZCL: Report\n")
+	p.dec = &decode.Tshark{Path: "/usr/bin/tshark", Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		path := args[1] // -r <path>
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		ng, err := pcap.ReadNG(f)
+		if err != nil {
+			return nil, err
+		}
+		if len(ng.Packets) != 3 {
+			return nil, fmt.Errorf("tshark saw %d flushed packets, want 3", len(ng.Packets))
+		}
+		return output, nil
+	}}
 	dir := t.TempDir()
 	sink := pluginsdk.NewTestSink(256)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -148,6 +167,18 @@ func TestCaptureDecodesEventsWhenTsharkIsAvailable(t *testing.T) {
 	if len(res.GetArtifacts()) != 1 || !strings.Contains(res.GetArtifacts()[0].GetMetadata()["decode"], "3 frames decoded, 2 events") {
 		t.Fatalf("artifact metadata = %v", res.GetArtifacts())
 	}
+	f, err := os.Open(res.GetArtifacts()[0].GetPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ng, err := pcap.ReadNG(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ng.Comment, "decode=tshark: 3 frames decoded, 2 events") {
+		t.Errorf("pcapng comment lacks decode status: %q", ng.Comment)
+	}
 }
 
 func TestCaptureRecordsSkippedDecodeAndHonorsDecodeFalse(t *testing.T) {
@@ -173,6 +204,18 @@ func TestCaptureRecordsSkippedDecodeAndHonorsDecodeFalse(t *testing.T) {
 	res := c.Result()
 	if len(res.GetArtifacts()) != 1 || !strings.HasPrefix(res.GetArtifacts()[0].GetMetadata()["decode"], "skipped:") {
 		t.Fatalf("artifacts = %v", res.GetArtifacts())
+	}
+	f, err := os.Open(res.GetArtifacts()[0].GetPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ng, err := pcap.ReadNG(f)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ng.Comment, "decode=skipped:") {
+		t.Errorf("pcapng comment lacks skipped decode status: %q", ng.Comment)
 	}
 	for _, e := range sink.Drain() {
 		if e.GetDecoded() != nil {
@@ -208,7 +251,20 @@ func TestCaptureRecordsSkippedDecodeAndHonorsDecodeFalse(t *testing.T) {
 	if called {
 		t.Fatal("tshark was invoked with decode=false")
 	}
-	if _, ok := c2.Result().GetArtifacts()[0].GetMetadata()["decode"]; ok {
+	art2 := c2.Result().GetArtifacts()[0]
+	if _, ok := art2.GetMetadata()["decode"]; ok {
 		t.Fatal("decode metadata present when decode=false")
+	}
+	f2, err := os.Open(art2.GetPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ng2, err := pcap.ReadNG(f2)
+	_ = f2.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ng2.Comment, "decode=") {
+		t.Fatalf("pcapng comment has decode status with decode=false: %q", ng2.Comment)
 	}
 }
