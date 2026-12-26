@@ -63,8 +63,22 @@ jobs. The CLI cleans up after a failed command as well.
 connection, device gone, cut off) is `UNKNOWN_OUTCOME`: not retryable, with the
 advice to read the state back. It never satisfies `expect_failure`.
 
+**Closing.** A control device (a power supply, a probe) that could not be closed, gave
+no answer within 15 s, or whose plugin died while it was open fails the run as
+`UNKNOWN_OUTCOME`, with the plugin's own text: it may still power or hold the
+target. After an earlier failure this is added to the first error, also when the
+start is undone. Each control device has its own time limit.
+
+**Core gone.** When the core exits or is killed, every plugin ends its captures and
+then closes each device that is still open, all at the same time, so that one that
+hangs does not keep another one powered. This takes at most 10 s; then the plugin
+exits. The SDK does it for every plugin. What a plugin leaves on at a normal close
+stays on here too: a PPK2 supply that was switched on with `set_dut_power`.
+
 ## Consequences
 
+- A run that was `complete` with a warning in the log about closing a control device
+  is now `failed`.
 - Experiments that relied on going on after an error need `continue_on_error` or
   `expect_failure`. The examples were checked against recorded runs.
 - A stop can take as long as the longest step.
