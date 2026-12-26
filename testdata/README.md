@@ -26,6 +26,11 @@ probe; they are not instructions to address the original bench.
   updated. It is a bounded replay fixture, not an accuracy/calibration test.
   `real/ppk2-ampere-1s.hwcap` remains the bounded one-second 100 kSa/s format
   fixture.
+* `real-cc2531-sniffer/protocol.json` retains the USB descriptors, control
+  trace, record layout, timestamps/tick rollover and RSSI/LQI/CRC status of a
+  real TI CC2531 dongle with TI Packet Sniffer firmware. Every captured MAC
+  frame was replaced with synthetic bytes; no PAN, addresses, payloads or
+  original frame bytes are retained.
 * `real-saleae/` retains exported CSVs, digital edges and decoded noise events
   from floating/hand-touched lines. The raw proprietary `capture.sal` archive,
   including physical-device metadata, is local-only and ignored; it is not in
