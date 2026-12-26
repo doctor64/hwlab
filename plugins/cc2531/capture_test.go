@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/faronov/hwlab/internal/decode"
 	"github.com/faronov/hwlab/internal/pcap"
 	"github.com/faronov/hwlab/internal/usb"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
@@ -31,10 +32,18 @@ func testEntry() Entry {
 	}
 }
 
+func noTshark() *decode.Tshark {
+	return &decode.Tshark{Path: "/nonexistent/tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
+		return nil, os.ErrNotExist
+	}}
+}
+
 func simPlugin(s *protocol.Sim) *Plugin {
-	return NewWith(func() []Entry { return []Entry{testEntry()} }, func(Entry, int, usb.OpenOptions) (usb.Port, error) {
+	p := NewWith(func() []Entry { return []Entry{testEntry()} }, func(Entry, int, usb.OpenOptions) (usb.Port, error) {
 		return s, nil
 	})
+	p.dec = noTshark()
+	return p
 }
 
 func captureReq(dir string, cfg map[string]any) pluginsdk.CaptureRequest {

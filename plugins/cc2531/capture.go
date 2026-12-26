@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/faronov/hwlab/internal/pcap"
 	"github.com/faronov/hwlab/internal/usb"
@@ -49,14 +50,17 @@ type capture struct {
 	ng       *pcap.NGWriter
 	wallAt   time.Time // wall time matching session time sessAt
 	sessAt   int64
+	wantDec  bool
 
 	batch    []*pluginv1.Event
 	batchAt  time.Time
 	tsList   []int64 // session ns per written frame, for mapping decode output back
 	packets  uint64
 	rssiSum  int64
+	decoded  uint64
 	writeErr error
 	runErr   error
+	decMeta  string
 
 	done chan struct{}
 	res  *pluginv1.StopCaptureResponse
@@ -69,7 +73,7 @@ func (p *Plugin) StartCapture(ctx context.Context, req pluginsdk.CaptureRequest,
 	if _, ok := req.Config["channel"]; !ok {
 		return nil, nil, status.Error(codes.InvalidArgument, "config.channel is required (11-26)")
 	}
-	ch, _, err := validateConfig(req.Config)
+	ch, wantDec, err := validateConfig(req.Config)
 	if err != nil {
 		return nil, nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -112,7 +116,7 @@ func (p *Plugin) StartCapture(ctx context.Context, req pluginsdk.CaptureRequest,
 	c := &capture{
 		p: p, dev: dev, release: release, channel: ch,
 		clock: clock, cm: protocol.NewClockMap(), timer: protocol.NewTimer(), parser: protocol.NewParser(), sink: sink,
-		wallAt: time.Now(), sessAt: clock.Now(), done: make(chan struct{}),
+		wallAt: time.Now(), sessAt: clock.Now(), wantDec: wantDec, done: make(chan struct{}),
 	}
 	if req.ArtifactDir != "" {
 		if err := os.MkdirAll(req.ArtifactDir, 0o755); err != nil {
@@ -172,6 +176,7 @@ func (c *capture) run(ctx context.Context) {
 		c.emitLog("warn", fmt.Sprintf("%d captured frames had the CRC-OK bit clear", st.BadCRC))
 	}
 	c.finishFile()
+	c.decode()
 	c.buildResult()
 }
 
@@ -300,6 +305,9 @@ func (c *capture) artifactMeta() map[string]string {
 	if c.packets > 0 {
 		meta["rssi_mean_dbm"] = fmt.Sprintf("%.1f", float64(c.rssiSum)/float64(c.packets))
 	}
+	if c.decMeta != "" {
+		meta["decode"] = c.decMeta
+	}
 	return meta
 }
 
@@ -323,6 +331,47 @@ func (c *capture) finishFile() {
 	}
 	if c.writeErr != nil {
 		c.emitLog("error", fmt.Sprintf("writing %s: %v", c.pcapPath, c.writeErr))
+	}
+}
+
+// decode runs the optional tshark pass and emits decoded events for every
+// frame that is not a bare acknowledgement. Missing tshark is not an error;
+// the reason is recorded in the artifact metadata.
+func (c *capture) decode() {
+	if c.pcapPath == "" || c.writeErr != nil || !c.wantDec || c.packets == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), decodeWait)
+	defer cancel()
+	sums, err := c.p.decoder().Summaries(ctx, c.pcapPath)
+	if err != nil {
+		c.decMeta = "skipped: " + err.Error()
+		return
+	}
+	var evs []*pluginv1.Event
+	for _, s := range sums {
+		if s.Frame < 1 || s.Frame > len(c.tsList) || strings.HasPrefix(s.Info, "Ack") {
+			continue
+		}
+		layers := strings.Split(s.Protocols, ":")
+		top := layers[len(layers)-1]
+		fields, _ := structpb.NewStruct(map[string]any{"frame": float64(s.Frame), "layers": s.Protocols})
+		evs = append(evs, &pluginv1.Event{TimestampNs: c.tsList[s.Frame-1], StreamId: packetStream, Payload: &pluginv1.Event_Decoded{
+			Decoded: &pluginv1.DecodedProtocolEvent{Protocol: top, Summary: s.Info, Fields: fields}}})
+	}
+	c.decoded = uint64(len(evs))
+	c.decMeta = fmt.Sprintf("tshark: %d frames decoded, %d events", len(sums), len(evs))
+	for len(evs) > 0 {
+		n := min(len(evs), 256)
+		evsBatch := evs[:n]
+		evs = evs[n:]
+		ectx, ecancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := c.sink.Emit(ectx, evsBatch...)
+		ecancel()
+		if err != nil {
+			c.decMeta += " (event delivery stopped: " + err.Error() + ")"
+			return
+		}
 	}
 }
 
@@ -355,7 +404,7 @@ func (c *capture) clockInfo() *pluginv1.ClockInfo {
 func (c *capture) buildResult() {
 	st := c.parser.Stats()
 	res := &pluginv1.StopCaptureResponse{
-		Stats: &pluginv1.CaptureStats{Events: c.packets},
+		Stats: &pluginv1.CaptureStats{Events: c.packets + c.decoded},
 		Clock: c.clockInfo(),
 	}
 	if st.BadCRC > 0 {

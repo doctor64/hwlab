@@ -1,0 +1,214 @@
+package cc2531
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/faronov/hwlab/internal/decode"
+	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
+	"github.com/faronov/hwlab/pkg/pluginsdk"
+	"github.com/faronov/hwlab/plugins/cc2531/protocol"
+)
+
+func testTshark() *decode.Tshark {
+	return &decode.Tshark{Path: "/usr/bin/tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("1\t0.0\twpan:wpan-tap\tAck\n2\t0.1\twpan:wpan-tap:zbee_nwk\tData, Dst: 0x0000\n3\t0.2\twpan:wpan-tap:zbee_nwk:zbee_aps\tZCL: Report\n"), nil
+	}}
+}
+
+func TestTsharkStatusAndDecodePcap(t *testing.T) {
+	p := NewWith(func() []Entry { return []Entry{testEntry()} }, nil)
+	p.dec = testTshark()
+	resp, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "tshark_status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := resp.GetResult().AsMap()
+	if m["available"] != true || m["path"] != "/usr/bin/tshark" {
+		t.Fatalf("tshark_status = %v", m)
+	}
+	args, _ := structpb.NewStruct(map[string]any{"path": "x.pcapng"})
+	resp, err = p.Invoke(context.Background(), &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "decode_pcap", Args: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = resp.GetResult().AsMap()
+	if m["frames"].(float64) != 3 || len(m["packets"].([]any)) != 3 || m["truncated"] != false {
+		t.Fatalf("decode result = %v", m)
+	}
+	layers := m["top_layer_counts"].(map[string]any)
+	if layers["zbee_nwk"].(float64) != 1 || layers["zbee_aps"].(float64) != 1 || layers["wpan-tap"].(float64) != 1 {
+		t.Fatalf("layers = %v", layers)
+	}
+
+	args, _ = structpb.NewStruct(map[string]any{"path": "x.pcapng", "limit": 1.0})
+	resp, err = p.Invoke(context.Background(), &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "decode_pcap", Args: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = resp.GetResult().AsMap()
+	if m["truncated"] != true || len(m["packets"].([]any)) != 1 {
+		t.Fatalf("limited decode = %v", m)
+	}
+}
+
+func TestDecodePcapValidationAndMissingTshark(t *testing.T) {
+	ctx := context.Background()
+	p := NewWith(func() []Entry { return []Entry{testEntry()} }, nil)
+	if _, err := p.Invoke(ctx, &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "decode_pcap", Args: mustStruct(t, map[string]any{})}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("missing path err = %v", err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	p.dec = &decode.Tshark{}
+	resp, err := p.Invoke(ctx, &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "tshark_status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := resp.GetResult().AsMap()
+	if m["available"] != false || !strings.Contains(m["hint"].(string), "tshark not found") {
+		t.Fatalf("missing tshark status = %v", m)
+	}
+	_, err = p.Invoke(ctx, &pluginv1.InvokeRequest{Capability: pluginv1.CapProtocolDecode, Method: "decode_pcap", Args: mustStruct(t, map[string]any{"path": "x.pcapng"})})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "tshark not found") {
+		t.Fatalf("missing tshark decode err = %v", err)
+	}
+}
+
+func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
+	t.Helper()
+	st, err := structpb.NewStruct(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestCaptureDecodesEventsWhenTsharkIsAvailable(t *testing.T) {
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	for i := 0; i < 3; i++ {
+		f := protocol.SimFrame{TimestampTicks: uint32(1000 + i*100), Data: []byte{0x02, 0x00, byte(i)}, CRCOK: true}
+		if err := s.QueueFrame(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := simPlugin(s)
+	p.dec = testTshark()
+	dir := t.TempDir()
+	sink := pluginsdk.NewTestSink(256)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, err := p.StartCapture(ctx, captureReq(dir, map[string]any{"channel": 15.0}), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	res := c.Result()
+	events := sink.Drain()
+
+	var packets []*pluginv1.Packet
+	var packetTss []int64
+	var decoded []*pluginv1.DecodedProtocolEvent
+	var decodedTss []int64
+	for _, e := range events {
+		if pk := e.GetPacket(); pk != nil {
+			packets = append(packets, pk)
+			packetTss = append(packetTss, e.GetTimestampNs())
+		}
+		if d := e.GetDecoded(); d != nil {
+			decoded = append(decoded, d)
+			decodedTss = append(decodedTss, e.GetTimestampNs())
+		}
+	}
+	if len(packets) != 3 || len(decoded) != 2 {
+		t.Fatalf("packets=%d decoded=%d", len(packets), len(decoded))
+	}
+	if decoded[0].GetProtocol() != "zbee_nwk" || decoded[1].GetProtocol() != "zbee_aps" {
+		t.Fatalf("decoded = %v", decoded)
+	}
+	if decodedTss[0] != packetTss[1] || decodedTss[1] != packetTss[2] {
+		t.Fatalf("decoded timestamps = %v, packet timestamps = %v", decodedTss, packetTss)
+	}
+	if decoded[0].GetFields().AsMap()["frame"].(float64) != 2 {
+		t.Fatalf("decoded fields = %v", decoded[0].GetFields().AsMap())
+	}
+	if res.GetStats().GetEvents() != 5 {
+		t.Fatalf("events = %d, want 5", res.GetStats().GetEvents())
+	}
+	if len(res.GetArtifacts()) != 1 || !strings.Contains(res.GetArtifacts()[0].GetMetadata()["decode"], "3 frames decoded, 2 events") {
+		t.Fatalf("artifact metadata = %v", res.GetArtifacts())
+	}
+}
+
+func TestCaptureRecordsSkippedDecodeAndHonorsDecodeFalse(t *testing.T) {
+	// Missing tshark: capture succeeds, no decoded events, metadata says skipped.
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	if err := s.QueueFrame(protocol.SimFrame{TimestampTicks: 1000, Data: []byte{0x02, 0x00, 0x01}, CRCOK: true}); err != nil {
+		t.Fatal(err)
+	}
+	p := simPlugin(s)
+	dir := t.TempDir()
+	sink := pluginsdk.NewTestSink(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, err := p.StartCapture(ctx, captureReq(dir, map[string]any{"channel": 15.0}), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	res := c.Result()
+	if len(res.GetArtifacts()) != 1 || !strings.HasPrefix(res.GetArtifacts()[0].GetMetadata()["decode"], "skipped:") {
+		t.Fatalf("artifacts = %v", res.GetArtifacts())
+	}
+	for _, e := range sink.Drain() {
+		if e.GetDecoded() != nil {
+			t.Fatalf("decoded event with missing tshark: %v", e)
+		}
+	}
+
+	// decode=false must not invoke tshark at all.
+	s2 := protocol.NewSim()
+	s2.ReadyPolls = 0
+	if err := s2.QueueFrame(protocol.SimFrame{TimestampTicks: 1000, Data: []byte{0x02, 0x00, 0x01}, CRCOK: true}); err != nil {
+		t.Fatal(err)
+	}
+	p2 := simPlugin(s2)
+	called := false
+	p2.dec = &decode.Tshark{Path: "/usr/bin/tshark", Run: func(context.Context, string, ...string) ([]byte, error) {
+		called = true
+		return nil, nil
+	}}
+	dir2 := t.TempDir()
+	sink2 := pluginsdk.NewTestSink(64)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	c2, _, err := p2.StartCapture(ctx2, captureReq(dir2, map[string]any{"channel": 15.0, "decode": false}), sink2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	cancel2()
+	if err := c2.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	_ = sink2.Drain()
+	if called {
+		t.Fatal("tshark was invoked with decode=false")
+	}
+	if _, ok := c2.Result().GetArtifacts()[0].GetMetadata()["decode"]; ok {
+		t.Fatal("decode metadata present when decode=false")
+	}
+}

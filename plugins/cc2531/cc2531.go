@@ -19,7 +19,9 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/faronov/hwlab/internal/decode"
 	"github.com/faronov/hwlab/internal/progarg"
 	"github.com/faronov/hwlab/internal/usb"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
@@ -58,6 +60,7 @@ type Opener func(e Entry, iface int, opt usb.OpenOptions) (usb.Port, error)
 type Plugin struct {
 	list Lister
 	open Opener
+	dec  *decode.Tshark
 
 	mu   sync.Mutex
 	cfg  map[string]map[string]any
@@ -72,13 +75,20 @@ func New() *Plugin {
 // NewWith injects enumeration and interface opening (tests).
 func NewWith(l Lister, o Opener) *Plugin {
 	return &Plugin{
-		list: l, open: o,
+		list: l, open: o, dec: &decode.Tshark{},
 		cfg: map[string]map[string]any{}, busy: map[string]bool{},
 	}
 }
 
 func defaultOpen(e Entry, iface int, opt usb.OpenOptions) (usb.Port, error) {
 	return usb.Open(e.Dev, iface, opt)
+}
+
+func (p *Plugin) decoder() *decode.Tshark {
+	if p.dec != nil {
+		return p.dec
+	}
+	return &decode.Tshark{}
 }
 
 // DeviceID is the topology-based identity of the dongle. The TI sniffer
@@ -300,10 +310,34 @@ func (p *Plugin) resolve(id string) (Entry, error) {
 }
 
 // Invoke implements pluginsdk.Plugin.
-func (p *Plugin) Invoke(_ context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {
+func (p *Plugin) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error) {
 	args := req.GetArgs().AsMap()
 	if err := progarg.CheckCall(p.Info().GetMethods(), req.GetCapability(), req.GetMethod(), args); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	return nil, status.Errorf(codes.Unimplemented, "cc2531 %s.%s is not implemented yet", req.GetCapability(), req.GetMethod())
+	var res map[string]any
+	var err error
+	switch req.GetCapability() + "." + req.GetMethod() {
+	case pluginv1.CapProtocolDecode + ".tshark_status":
+		res = map[string]any{}
+		if path, aerr := p.decoder().Available(); aerr != nil {
+			res["available"] = false
+			res["hint"] = aerr.Error()
+		} else {
+			res["available"] = true
+			res["path"] = path
+		}
+	case pluginv1.CapProtocolDecode + ".decode_pcap":
+		res, err = p.decodePcap(ctx, args)
+	default:
+		return nil, status.Errorf(codes.Unimplemented, "cc2531 %s.%s is not implemented yet", req.GetCapability(), req.GetMethod())
+	}
+	if err != nil {
+		return nil, err
+	}
+	st, err := structpb.NewStruct(res)
+	if err != nil {
+		return nil, err
+	}
+	return &pluginv1.InvokeResponse{Result: st}, nil
 }
