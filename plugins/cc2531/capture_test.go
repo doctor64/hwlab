@@ -550,3 +550,61 @@ func TestValidateChannel(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureCoalescedRecordsPreserveDeviceDeltas(t *testing.T) {
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	// Two records delivered in one bulk read: 3,200,000 ticks = 100 ms apart.
+	for i, ts := range []uint32{1000, 3_201_000} {
+		if err := s.QueueFrame(protocol.SimFrame{
+			TimestampTicks: ts,
+			Data:           []byte{0x02, 0x00, byte(i)},
+			CRCOK:          true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := simPlugin(s)
+	dir := t.TempDir()
+	sink := pluginsdk.NewTestSink(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, err := p.StartCapture(ctx, captureReq(dir, map[string]any{"channel": 15.0, "decode": false}), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	res := c.Result()
+	events := sink.Drain()
+	var tss []int64
+	for _, e := range events {
+		if e.GetPacket() != nil {
+			tss = append(tss, e.GetTimestampNs())
+		}
+	}
+	if len(tss) != 2 {
+		t.Fatalf("packets = %v", tss)
+	}
+	const wantDelta = int64(100_000_000)
+	if got := tss[1] - tss[0]; got != wantDelta {
+		t.Fatalf("coalesced event delta = %d ns, want %d ns", got, wantDelta)
+	}
+	if len(res.GetArtifacts()) != 1 {
+		t.Fatalf("artifacts = %v", res.GetArtifacts())
+	}
+	f, err := os.Open(res.GetArtifacts()[0].GetPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ng, err := pcap.ReadNG(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ng.Packets) != 2 || ng.Packets[1].TsNs-ng.Packets[0].TsNs != wantDelta {
+		t.Fatalf("pcapng coalesced timestamps = %+v", ng.Packets)
+	}
+}

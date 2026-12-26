@@ -112,3 +112,32 @@ func TestClockMapForgetsOldOffsets(t *testing.T) {
 		}
 	}
 }
+
+func TestClockMapBatchNsPreservesDeviceDeltas(t *testing.T) {
+	c := NewClockMap()
+	const host = int64(10_000_000_000)
+	dev := []int64{1_000_000_000, 1_100_000_000, 1_200_000_000}
+	got := c.MapBatchNs(dev, host)
+	if len(got) != 3 {
+		t.Fatalf("got %d timestamps, want 3", len(got))
+	}
+	if got[1]-got[0] != 100_000_000 || got[2]-got[1] != 100_000_000 {
+		t.Fatalf("batch timestamps lost device deltas: %v", got)
+	}
+	if got[2] != host {
+		t.Fatalf("newest batch timestamp = %d, want host %d", got[2], host)
+	}
+	if st := c.Stats(); st.Samples != 3 || st.OffsetNs != host-1_200_000_000 {
+		t.Fatalf("stats = %+v", st)
+	}
+}
+
+func TestClockMapBatchNsSingleMatchesMapNs(t *testing.T) {
+	a, b := NewClockMap(), NewClockMap()
+	const dev, host = int64(123_456_789), int64(9_000_000_000)
+	gotBatch := a.MapBatchNs([]int64{dev}, host)
+	gotSingle := b.MapNs(dev, host)
+	if len(gotBatch) != 1 || gotBatch[0] != gotSingle || a.Stats() != b.Stats() {
+		t.Fatalf("batch %v/%+v != single %d/%+v", gotBatch, a.Stats(), gotSingle, b.Stats())
+	}
+}

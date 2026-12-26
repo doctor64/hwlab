@@ -188,8 +188,12 @@ func (c *capture) readLoop(ctx context.Context) error {
 		b, err := c.dev.Read(ctx, readTimeout)
 		rx := time.Now()
 		if len(b) > 0 {
-			if ferr := c.parser.Feed(b, func(r protocol.Record) { c.onRecord(r, rx) }); ferr != nil {
+			var records []protocol.Record
+			if ferr := c.parser.Feed(b, func(r protocol.Record) { records = append(records, r) }); ferr != nil {
 				return ferr
+			}
+			if len(records) > 0 {
+				c.onRecords(records, rx)
 			}
 		}
 		c.tick(rx)
@@ -205,20 +209,42 @@ func (c *capture) readLoop(ctx context.Context) error {
 	}
 }
 
-func (c *capture) onRecord(r protocol.Record, rx time.Time) {
-	switch r.Type {
-	case protocol.RecordTick:
-		c.timer.ObserveTick(r.Tick)
-	case protocol.RecordData:
-		c.onFrame(r.Frame, rx)
+type batchFrame struct {
+	frame protocol.Frame
+	ext   uint64
+	devNs int64
+}
+
+// onRecords processes every record from one bulk read. Records from one read
+// share one host receive time, so the clock map gets one offset sample for the
+// newest frame in the batch; mapping the batch with that offset preserves the
+// device-timer differences between frames instead of collapsing them.
+func (c *capture) onRecords(records []protocol.Record, rx time.Time) {
+	frames := make([]batchFrame, 0, len(records))
+	for _, r := range records {
+		switch r.Type {
+		case protocol.RecordTick:
+			c.timer.ObserveTick(r.Tick)
+		case protocol.RecordData:
+			ext := c.timer.Extend(r.Frame.TimestampTicks)
+			frames = append(frames, batchFrame{frame: r.Frame, ext: ext, devNs: protocol.TicksToNs(ext)})
+		}
+	}
+	if len(frames) == 0 {
+		return
+	}
+	devNs := make([]int64, len(frames))
+	for i := range frames {
+		devNs[i] = frames[i].devNs
+	}
+	hostNs := c.clock.At(rx)
+	tss := c.cm.MapBatchNs(devNs, hostNs)
+	for i := range frames {
+		c.emitFrame(frames[i].frame, frames[i].ext, hostNs, tss[i], rx)
 	}
 }
 
-func (c *capture) onFrame(f protocol.Frame, rx time.Time) {
-	ext := c.timer.Extend(f.TimestampTicks)
-	devNs := protocol.TicksToNs(ext)
-	hostNs := c.clock.At(rx)
-	ts := c.cm.MapNs(devNs, hostNs)
+func (c *capture) emitFrame(f protocol.Frame, ext uint64, hostNs, ts int64, rx time.Time) {
 	c.packets++
 	c.rssiSum += int64(f.RSSI)
 	if c.ng != nil && c.writeErr == nil {

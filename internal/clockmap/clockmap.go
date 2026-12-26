@@ -73,6 +73,37 @@ func (c *ClockMap) Map(devUs, hostNs int64) int64 {
 // sub-microsecond device timers; the estimator itself still works in whole
 // nanoseconds.
 func (c *ClockMap) MapNs(devNs, hostNs int64) int64 {
+	est := c.observeNs(devNs, hostNs)
+	return c.mapWithOffset(devNs, hostNs, est)
+}
+
+// MapBatchNs maps several device timestamps that arrived in one host receive
+// event (for example one bulk USB transfer) using a single offset estimate.
+// devNs must be in non-decreasing device-time order. The estimator is updated
+// once from the newest timestamp in the batch, so device-time differences
+// between records in the same transfer are preserved instead of collapsing to
+// one host timestamp. Results are non-decreasing.
+func (c *ClockMap) MapBatchNs(devNs []int64, hostNs int64) []int64 {
+	if len(devNs) == 0 {
+		return nil
+	}
+	latest := devNs[0]
+	for _, d := range devNs[1:] {
+		if d > latest {
+			latest = d
+		}
+	}
+	est := c.observeNs(latest, hostNs)
+	out := make([]int64, len(devNs))
+	for i, d := range devNs {
+		out[i] = c.mapWithOffset(d, hostNs, est)
+	}
+	return out
+}
+
+// observeNs updates the offset estimator from one device timestamp received
+// at hostNs and returns the offset estimate in effect for that host event.
+func (c *ClockMap) observeNs(devNs, hostNs int64) int64 {
 	if c.started && devNs < c.lastDevNs-1_000_000_000 {
 		// The device timer jumped back by more than a second: it rebooted.
 		c.wins = c.wins[:0]
@@ -110,6 +141,10 @@ func (c *ClockMap) MapNs(devNs, hostNs int64) int64 {
 			est = w.min
 		}
 	}
+	return est
+}
+
+func (c *ClockMap) mapWithOffset(devNs, hostNs, est int64) int64 {
 	ts := devNs + est
 	if ts < c.lastTs {
 		ts = c.lastTs
