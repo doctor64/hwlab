@@ -428,3 +428,125 @@ func TestCaptureFullSinkStillWritesPcap(t *testing.T) {
 		t.Fatalf("pcapng has %d packets/Received %d, want %d", len(ng.Packets), ng.Received, n)
 	}
 }
+
+func TestBusyDeviceRejectedForCaptureAndScan(t *testing.T) {
+	sims := []*protocol.Sim{protocol.NewSim(), protocol.NewSim()}
+	for _, s := range sims {
+		s.ReadyPolls = 0
+	}
+	next := 0
+	p := NewWith(func() []Entry { return []Entry{testEntry()} }, func(Entry, int, usb.OpenOptions) (usb.Port, error) {
+		if next >= len(sims) {
+			t.Fatal("unexpected extra open")
+		}
+		s := sims[next]
+		next++
+		return s, nil
+	})
+	p.dec = noTshark()
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, err := p.StartCapture(ctx, captureReq("", map[string]any{"channel": 15.0, "decode": false}), pluginsdk.NewTestSink(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.StartCapture(context.Background(), captureReq("", map[string]any{"channel": 15.0}), pluginsdk.NewTestSink(4)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("second capture err = %v, want FailedPrecondition", err)
+	}
+	_, err = p.Invoke(context.Background(), &pluginv1.InvokeRequest{
+		DeviceId: testID, Capability: pluginv1.CapPacketCapture, Method: "scan",
+		Args: scanArgs(t, map[string]any{"channels": "15", "dwell_ms": 10.0}),
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("scan during capture err = %v, want FailedPrecondition", err)
+	}
+	cancel()
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if sims[0].CloseCount() != 1 {
+		t.Fatalf("capture close count = %d", sims[0].CloseCount())
+	}
+	// Busy was released: a scan now opens the next device.
+	_, err = p.Invoke(context.Background(), &pluginv1.InvokeRequest{
+		DeviceId: testID, Capability: pluginv1.CapPacketCapture, Method: "scan",
+		Args: scanArgs(t, map[string]any{"channels": "15", "dwell_ms": 10.0}),
+	})
+	if err != nil {
+		t.Fatalf("scan after capture: %v", err)
+	}
+	if next != 2 || sims[1].CloseCount() != 1 {
+		t.Fatalf("scan open/close: next=%d closes=%d", next, sims[1].CloseCount())
+	}
+}
+
+func TestCaptureNoFramesCancelledCleanly(t *testing.T) {
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	p := simPlugin(s)
+	dir := t.TempDir()
+	sink := pluginsdk.NewTestSink(64)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, err := p.StartCapture(ctx, captureReq(dir, map[string]any{"channel": 15.0, "decode": false}), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	res := c.Result()
+	if len(res.GetArtifacts()) != 1 || res.GetArtifacts()[0].GetMetadata()["packets"] != "0" {
+		t.Fatalf("artifacts = %v", res.GetArtifacts())
+	}
+	if res.GetStats().GetEvents() != 0 {
+		t.Fatalf("events = %d", res.GetStats().GetEvents())
+	}
+	if s.Receiving() || s.CloseCount() != 1 {
+		t.Fatalf("sim after empty capture: receiving=%v closes=%d", s.Receiving(), s.CloseCount())
+	}
+}
+
+func TestCaptureParserErrorIsReported(t *testing.T) {
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	s.QueueRaw([]byte{protocol.RecordData, 0xff, 0xff})
+	p := simPlugin(s)
+	dir := t.TempDir()
+	sink := pluginsdk.NewTestSink(64)
+	c, _, err := p.StartCapture(context.Background(), captureReq(dir, map[string]any{"channel": 15.0, "decode": false}), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err == nil || !strings.Contains(err.Error(), "invalid record length") {
+		t.Fatalf("Wait err = %v, want invalid record length", err)
+	}
+	res := c.Result()
+	if len(res.GetArtifacts()) != 1 {
+		t.Fatalf("artifacts = %v", res.GetArtifacts())
+	}
+	var sawErr bool
+	for _, e := range sink.Drain() {
+		if l := e.GetLog(); l != nil && l.GetLevel() == "error" {
+			sawErr = true
+		}
+	}
+	if !sawErr {
+		t.Fatal("no error log for parser failure")
+	}
+}
+
+func TestValidateChannel(t *testing.T) {
+	for _, v := range []any{float64(11), float64(26), float64(15), 11, int32(26), int64(15)} {
+		if ch, err := ValidateChannel(v); err != nil {
+			t.Errorf("ValidateChannel(%v): %v", v, err)
+		} else if ch < 11 || ch > 26 {
+			t.Errorf("ValidateChannel(%v) = %d", v, ch)
+		}
+	}
+	for _, v := range []any{float64(10), float64(27), 15.5, "15", nil, true, int64(100)} {
+		if _, err := ValidateChannel(v); err == nil {
+			t.Errorf("ValidateChannel(%v) succeeded", v)
+		}
+	}
+}

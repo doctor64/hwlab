@@ -338,3 +338,15 @@ func TestAlreadyStarted(t *testing.T) {
 		t.Fatalf("second Start err = %v, want ErrAlreadyStarted", err)
 	}
 }
+
+func TestReadRequiresBulkInEndpoint(t *testing.T) {
+	p := newFakePort()
+	d := New(p, 0, 64)
+	if _, err := d.Read(context.Background(), time.Millisecond); err == nil {
+		t.Fatal("Read with no bulk IN endpoint succeeded")
+	}
+	d = New(p, 0x83, 64)
+	if _, err := d.Read(context.Background(), time.Millisecond); !errors.Is(err, usb.ErrTimeout) {
+		t.Fatalf("Read err = %v, want ErrTimeout from fake port", err)
+	}
+}
