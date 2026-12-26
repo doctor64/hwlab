@@ -318,6 +318,8 @@ func (p *Plugin) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*plug
 	var res map[string]any
 	var err error
 	switch req.GetCapability() + "." + req.GetMethod() {
+	case pluginv1.CapPacketCapture + ".scan":
+		res, err = p.scan(ctx, req.GetDeviceId(), args)
 	case pluginv1.CapProtocolDecode + ".tshark_status":
 		res = map[string]any{}
 		if path, aerr := p.decoder().Available(); aerr != nil {
