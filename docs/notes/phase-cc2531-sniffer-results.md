@@ -43,11 +43,51 @@ Via `hwlab` with the `cc2531` plugin and `--plugin cc2531`:
 
 - Absolute timestamp accuracy against a reference clock; USB transit latency
   is unknown and reported as a clock limit.
-- A hardware capture long enough to cross the 32-bit timer wrap through the
-  plugin itself (the wrap was verified at protocol level and with the
-  simulator/fixture).
+- Persistent TI sniffer firmware error-state induction: no deterministic/safe
+  trigger is documented; recovery after unplug/replug and software USB reset
+  was verified, and error cleanup is covered by simulator tests.
+- Comparison against an nRF 802.15.4 sniffer on the same channel (no nRF
+  sniffer attached; excluded from this run).
 - Killerbee-compatible Bumblebee firmware, capture format and injection
   (Phase 2); TI firmware is receive-only.
 - macOS and Windows transports.
 - Other CC2531 firmware or second dongle models.
 - Hardware frame loss is not measured (`capture.lost_frames=not measured`).
+
+## Combined XDS110 EnergyTrace + CC2531 (channel 15)
+
+Hardware: XDS110 in an attached CC1352R1 Launchpad (`0451:bef3`, firmware
+3.0.0.36) using the native EnergyTrace stream, plus the CC2531 sniffer on
+channel 15. The run used `examples/cc2531-energytrace.yaml` with `--yes`
+because EnergyTrace is gated by `allow_target_power`.
+
+| Check | Result |
+|---|---|
+| Session status | `complete` (10.95 s session, two devices: `power` xds110 and `radio` cc2531) |
+| EnergyTrace data | 2,560,000 current samples at 256 kSPS (625 power batches), 0 dropped batches; range 0 / current only; voltage and energy are not measured by EnergyTrace |
+| CC2531 capture | 7 packet events on channel 15 (including DATA/ACK pairs) and 4 decoded timeline events; pcapng TAP opened with channel 15, RSSI and LQI TLVs |
+| Combined artifacts | `artifacts/radio/cc2531-ch15.pcapng`; power stream in `captures/power/current.hwcap`; overview plots rendered |
+| Clock metadata | EnergyTrace: stream-start host clock, 3906 ns resolution, error `[-122476, +133244] ns`, both bounds bounded; CC2531: 31 ns device-timer resolution, drift -7.55 ppm, jitter 2.06 ms, error `[-1.6 ms, +unbounded]` (late side unbounded by USB transit latency) |
+| `explain` | `explain --spike 10 --nominal-voltage 3.3` reported the nearest packet about 1.1 s away and correctly marked cross-device order `undetermined` because the CC2531 late bound is unbounded; a packet-anchored query reported the nearest spike 0.263 ms away with the same clock caveats |
+| Cleanup | CC2531 radio stopped and interface released; XDS110 EnergyTrace stopped/released interfaces; `DebugProbe.info` and a subsequent CC2531 scan both worked afterwards |
+
+EnergyTrace is inherited from the xds110 plugin as **PROTOCOL_PARTIAL range 0,
+current-only**, with absolute current accuracy unverified against a calibrated
+load. The observed channel-15 packets were ambient/available Zigbee traffic;
+this run validates the combined capture, artifacts and clock reporting, not a
+specific DUT-to-spike causal attribution. `analysis.nominal_voltage: 3.3` only
+provides an assumed voltage for energy estimates.
+
+## Additional step 14 hardware checks
+
+Executed after the initial phase validation on the attached CC2531 (TI Packet
+Sniffer firmware, no flashing):
+
+| Check | Result |
+|---|---|
+| Repeated start/stop cycles | PASS — 15 consecutive CLI `sniffer capture --plugin cc2531 --channel 15 --duration 150ms --no-decode` cycles all exited 0 with status `complete` and one pcapng artifact each; a following scan opened the interface successfully |
+| Full 137 s plugin capture across the 32-bit wrap | PASS — session `2026-12-26T205924Z-sniffer-capture` completed with 319 channel-15 packets; raw timer wrapped at packet 318 from `4259028865` to `21695541` while extended ticks continued `4259028865 -> 4316662837`; session timestamps and pcapng timestamps were monotonic (319 frames, 0 non-monotonic); 3 bad-CRC frames were retained/warned; clock drift -42.1 ppm, jitter 4.1 ms, no device resets |
+| Software USB reset during capture | PASS — resetting the dongle mid-capture produced a failed session with explicit `device disconnected` error, retained the partial artifact and released the interface; a subsequent capture completed |
+| Physical unplug/replug during capture | PASS — unplugging and replugging the CC2531 during a channel-15 capture made the capture fail with an explicit `endpoint stalled` error plus reported stop/power-off cleanup errors; the partial artifact (36 packets) was kept; the dongle re-enumerated at a new USB address (`39 -> 41`) with the same topology id `0451:16ae@1-12.6`; `hwlab devices` rediscovered it and a subsequent capture completed |
+| Unclean previous state | PASS — a manual control start on channel 15 was closed without stop/power-off; the next plugin capture completed normally |
+| Persistent firmware error state | NOT INDUCED — no documented safe trigger; physical replug recovery path was exercised above and protocol/simulator error paths are tested |

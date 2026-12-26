@@ -84,6 +84,20 @@ and marked `crc_ok=false`; the capture result warns when any were seen. The
 statistics and the unknown USB transit latency
 ([ADR 0053](adr/0053-cc2531-sniffer.md)).
 
+## Combined XDS110 EnergyTrace + CC2531 (channel 15)
+
+```sh
+hwlab devices
+hwlab run --yes examples/cc2531-energytrace.yaml
+```
+
+EnergyTrace is range 0, current-only (256 kSPS) and PROTOCOL_PARTIAL; its
+absolute current accuracy is unverified and voltage/energy are not measured by
+the stream, so `analysis.nominal_voltage` is only an analysis assumption. The
+CC2531 side uses channel 15 and TI Packet Sniffer firmware; hwlab never flashes
+it. See [results](notes/phase-cc2531-sniffer-results.md) and
+[ADR 0053](adr/0053-cc2531-sniffer.md).
+
 ## nRF 802.15.4 transmit (zigbee-rs radio lab firmware)
 
 **Status: sniffing, `firmware_info` and plain transmits proven on a real
