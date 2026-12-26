@@ -1,7 +1,8 @@
 # ADR 0053 — CC2531 USB sniffer (TI Packet Sniffer and Killerbee-compatible firmware)
 
-Status: proposed. Phase 1 protocol investigation completed on real hardware
-(2026-12-26); plugin implementation pending.
+Status: accepted. Phase 1 (TI Packet Sniffer firmware capture, scan, decode)
+implemented and validated on real hardware (2026-12-26); Phase 2
+(Killerbee-compatible Bumblebee firmware capture/injection) pending.
 
 ## Context
 
@@ -23,8 +24,8 @@ firmware that is already on the dongle.
    USB interface descriptors before any firmware-specific command is sent.
    `0451:16ae` with bulk IN `0x83` only is the TI Packet Sniffer backend;
    `0451:16ae` with bulk IN `0x82` and bulk OUT `0x03` is the Bumblebee
-   backend (Phase 2). Unknown descriptors are listed as unsupported and left
-   untouched.
+   backend (Phase 2). Phase 1 lists only TI-firmware dongles; other layouts
+   are left untouched and unconfigured.
 2. Never flash, erase, upgrade or replace firmware from this plugin. There is
    no fallback that tries the other firmware's control protocol after a
    mismatch.
@@ -92,9 +93,39 @@ stream and tolerate splits/coalescing.
 - The device timestamp is a 32-bit counter in `1/32 µs` ticks (31.25 ns
   resolution). The 32-bit value wraps every `134.217728 s`; the type-1 tick
   record with value 0 identifies the rollover and extends it to a 64-bit
-  device timer. The mapped session time will use the same windowed
-  minimum-offset clock model as `nrf802154`, with the unknown USB transit
-  latency reported as a timing limit.
+  device timer. The implementation maps it with the same windowed
+  minimum-offset clock model as `nrf802154` (`clockmap.MapNs`), with the
+  unknown USB transit latency reported as a timing limit.
+
+## Phase 1 implementation and validation (2026-12-26)
+
+Implemented in `plugins/cc2531`:
+
+- USB discovery, descriptor-based firmware classification and topology
+  identity (`0451:16ae@<sysname>`).
+- TI control protocol, streaming bulk record parser, 64-bit timer
+  reconstruction across the 134.217728 s wrap, and clock mapping.
+- Timeline packet events, 802.15.4 TAP pcapng artifacts, optional tshark
+  decoding, channel scan and CLI `--plugin cc2531` selection.
+- No flash/program/erase path; TI firmware remains receive-only and
+  `PacketInjection` is not advertised.
+
+Live validation: the attached CC2531 dongle captured 41 packets on channel 11
+into a Wireshark-readable TAP pcapng (one bad-CRC frame retained and warned),
+a 2 s capture produced 18 packet events and 11 decoded events through tshark,
+and scan reported channel 11 active and channel 23 inactive. The 137 s protocol
+probe crossed the timestamp rollover with no malformed records. Details and
+limits are in [phase-cc2531-sniffer-results.md](../notes/phase-cc2531-sniffer-results.md).
+
+## Phase 2 (planned)
+
+Bumblebee full-USB firmware (same VID/PID, endpoints `0x82` IN and `0x03` OUT)
+is detected separately and adds its command/frame parser, capture and guarded
+`PacketInjection.transmit`: raw PSDU without FCS (1-125 bytes), channel
+11-26, DANGER_CONFIRM, rate limiting, audit log, outbound pcapng/timeline
+records, and no claim of a MAC ACK or hardware CCA/TX-power support. Firmware
+is never flashed by hwlab; a dongle stays on whatever correct firmware is
+already flashed.
 
 ## Consequences
 
