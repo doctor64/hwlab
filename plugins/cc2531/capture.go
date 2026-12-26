@@ -193,11 +193,12 @@ func (c *capture) readLoop(ctx context.Context) error {
 		rx := time.Now()
 		if len(b) > 0 {
 			var records []protocol.Record
-			if ferr := c.parser.Feed(b, func(r protocol.Record) { records = append(records, r) }); ferr != nil {
-				return ferr
-			}
+			ferr := c.parser.Feed(b, func(r protocol.Record) { records = append(records, r) })
 			if len(records) > 0 {
 				c.onRecords(records, rx)
+			}
+			if ferr != nil {
+				return ferr
 			}
 		}
 		c.tick(rx)

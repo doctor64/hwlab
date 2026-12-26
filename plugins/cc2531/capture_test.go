@@ -536,6 +536,56 @@ func TestCaptureParserErrorIsReported(t *testing.T) {
 	}
 }
 
+func TestCaptureKeepsRecordsBeforeParserLengthError(t *testing.T) {
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	frame := protocol.SimFrame{TimestampTicks: 1234, Data: []byte{0x02, 0x00, 0x01}, CRCOK: true}
+	rec, err := frame.Record()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deliver a valid record and an invalid header in the same bulk read.
+	s.QueueRaw(append(rec, protocol.RecordData, 0xff, 0xff))
+	p := simPlugin(s)
+	dir := t.TempDir()
+	sink := pluginsdk.NewTestSink(64)
+	c, _, err := p.StartCapture(context.Background(), captureReq(dir, map[string]any{"channel": 15.0, "decode": false}), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); err == nil || !strings.Contains(err.Error(), "invalid record length") {
+		t.Fatalf("Wait err = %v, want invalid record length", err)
+	}
+	res := c.Result()
+	if len(res.GetArtifacts()) != 1 {
+		t.Fatalf("artifacts = %v", res.GetArtifacts())
+	}
+	if got := res.GetArtifacts()[0].GetMetadata()["capture.malformed_records"]; got != "1" {
+		t.Fatalf("malformed records = %q, want 1", got)
+	}
+	var packetEvents int
+	for _, e := range sink.Drain() {
+		if e.GetPacket() != nil {
+			packetEvents++
+		}
+	}
+	if packetEvents != 1 {
+		t.Fatalf("timeline packet events = %d, want 1 before the malformed record", packetEvents)
+	}
+	f, err := os.Open(res.GetArtifacts()[0].GetPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ng, err := pcap.ReadNG(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ng.Packets) != 1 || ng.Received != 1 {
+		t.Fatalf("pcapng packets=%d received=%d, want 1", len(ng.Packets), ng.Received)
+	}
+}
+
 func TestValidateChannel(t *testing.T) {
 	for _, v := range []any{float64(11), float64(26), float64(15), 11, int32(26), int64(15)} {
 		if ch, err := ValidateChannel(v); err != nil {
