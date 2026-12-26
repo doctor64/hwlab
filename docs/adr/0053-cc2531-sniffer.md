@@ -138,4 +138,8 @@ already flashed.
   injection; TI firmware never advertises injection.
 - The fixture `testdata/real-cc2531-sniffer/protocol.json` retains the live
   control trace, record layout, timestamps, rollover and status values, with
-  every captured MAC frame replaced by synthetic bytes.
+  every captured MAC frame replaced by synthetic bytes. The sanitized recorded
+  session `testdata/real-cc2531-sniffer/2026-12-26T194502Z-cc2531-live/`
+  retains recorded times, lengths, radio status and clock bounds for offline
+  timeline/pcapng replay; its MAC frames are synthetic and its topology id is
+  fictional.

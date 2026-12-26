@@ -174,6 +174,7 @@ Code, fixtures and passing tests are not hardware validation.
   - repeated cycles: 15 consecutive channel-15 captures completed with artifacts and a following scan succeeded
   - full 137 s plugin capture crossed the 32-bit timer wrap (319 packets; raw 4259028865 -> 21695541, extended continued to 4316662837; session and pcapng timestamps monotonic)
   - software USB reset and physical unplug/replug during capture both produced explicit errors, kept partial artifacts, released the interface and recovered on a subsequent capture; unplug re-enumerated at a new USB address with the same topology id
+  - sanitized recorded channel-11 session fixture (41 packets, one bad CRC, clock bounds) replays offline through timeline and pcapng with no plugin or hardware
   - protocol/parser/simulator and plugin tests; make test, make race and make check-cgo pass
 - unverified:
   - absolute timestamp accuracy against a reference clock (unknown USB transit latency)

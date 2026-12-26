@@ -31,6 +31,12 @@ probe; they are not instructions to address the original bench.
   real TI CC2531 dongle with TI Packet Sniffer firmware. Every captured MAC
   frame was replaced with synthetic bytes; no PAN, addresses, payloads or
   original frame bytes are retained.
+* `real-cc2531-sniffer/2026-12-26T194502Z-cc2531-live/` is a bounded 3 s
+  channel-11 capture session from that dongle: recorded packet times, lengths,
+  channel/RSSI/LQI/CRC-OK status, device timestamps and capture-clock bounds
+  are retained, but **every MAC frame is synthetic** and the USB topology id is
+  replaced by the fictional `0451:16ae@1-4`. It guards offline timeline and
+  pcapng replay, not original Zigbee decoding.
 * `real-saleae/` retains exported CSVs, digital edges and decoded noise events
   from floating/hand-touched lines. The raw proprietary `capture.sal` archive,
   including physical-device metadata, is local-only and ignored; it is not in

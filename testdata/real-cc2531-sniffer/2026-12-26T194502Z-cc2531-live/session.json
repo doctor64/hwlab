@@ -1,0 +1,55 @@
+{
+  "format_version": 1,
+  "id": "2026-12-26T194502Z-cc2531-live",
+  "name": "cc2531-live",
+  "status": "complete",
+  "created_at": "2026-12-26T19:45:02.021698824Z",
+  "wall_epoch_unix_ns": 1798314302021698824,
+  "duration_ns": 3111996734,
+  "hwlab_version": "0.1.0-dev",
+  "experiment": "name: cc2531-live\nduration: 3s\ndevices:\n  rf:\n    plugin: cc2531\n    device: \"0451:16ae@1-4\"\n    channel: 11\n    decode: false\n",
+  "devices": [
+    {
+      "alias": "rf",
+      "device_id": "0451:16ae@1-4",
+      "plugin_id": "cc2531",
+      "name": "TI CC2531 packet sniffer",
+      "capabilities": [
+        "ArtifactExport",
+        "PacketCapture",
+        "TimedCapture"
+      ],
+      "config": {
+        "channel": 11,
+        "decode": false
+      },
+      "clock_offset_ns": 0
+    }
+  ],
+  "captures": [
+    {
+      "id": "rf",
+      "alias": "rf",
+      "started_ns": 79882188,
+      "stopped_ns": 3111996734,
+      "request_ns": 263831,
+      "clock": {
+        "source": "device timer (1/32 us ticks), mapped by minimum-offset estimator",
+        "resolution_ns": 31,
+        "error_min_ns": -1600000,
+        "error_min_bounded": true,
+        "error_max_ns": 0,
+        "error_max_bounded": false,
+        "jitter_ns": 3215165,
+        "drift_ppm": -25.24399999999834,
+        "note": "relative timing between frames is device-timer accurate; absolute alignment is late by the unknown minimum USB transit latency; host receive minus stamped time was 0.7 ms mean, 3.2 ms max (not a bound); the early side assumes a clock drift of at most 200 ppm, not measured"
+      },
+      "events": 41,
+      "samples": 0,
+      "dropped_batches": 0,
+      "warnings": [
+        "1 captured frames had the CRC-OK bit clear"
+      ]
+    }
+  ]
+}

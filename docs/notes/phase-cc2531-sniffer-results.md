@@ -36,8 +36,11 @@ Via `hwlab` with the `cc2531` plugin and `--plugin cc2531`:
   channel 23 reported inactive; the radio was left stopped and the interface
   released.
 - **Tests:** protocol parser/simulator/clock tests and plugin capture, scan,
-  decode and CLI tests pass. `make test`, `make race` and `make check-cgo`
-  pass.
+  decode and CLI tests pass. The sanitized recorded channel-11 session under
+  `testdata/real-cc2531-sniffer/2026-12-26T194502Z-cc2531-live/` (synthetic
+  MAC frames, recorded times/clock bounds) replays through timeline and
+  pcapng offline with no plugin or hardware. `make test`, `make race` and
+  `make check-cgo` pass.
 
 ## Not verified / limits
 
