@@ -396,11 +396,11 @@ func (s *Sim) takeLocked(limit int) []byte {
 		*buf = (*buf)[n:]
 		limit -= n
 	}
-	take(&s.any)
+	buf := s.byChannel[s.channel]
+	take(&buf)
+	s.byChannel[s.channel] = buf
 	if limit > 0 {
-		buf := s.byChannel[s.channel]
-		take(&buf)
-		s.byChannel[s.channel] = buf
+		take(&s.any)
 	}
 	return out
 }

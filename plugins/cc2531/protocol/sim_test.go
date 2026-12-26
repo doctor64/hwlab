@@ -205,6 +205,42 @@ func TestSimPerChannelQueue(t *testing.T) {
 	}
 }
 
+func TestSimPerChannelQueuePreferredOverGeneral(t *testing.T) {
+	s := NewSim()
+	s.ReadyPolls = 0
+	general := SimFrame{TimestampTicks: 1, Data: []byte{0x02, 0x00, 0x01}, CRCOK: true}
+	ch11 := SimFrame{Channel: 11, TimestampTicks: 2, Data: []byte{0x02, 0x00, 0x11}, CRCOK: true}
+	ch23 := SimFrame{Channel: 23, TimestampTicks: 3, Data: []byte{0x02, 0x00, 0x23}, CRCOK: true}
+	if err := s.QueueFrame(general); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QueueFrame(ch11); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QueueFrame(ch23); err != nil {
+		t.Fatal(err)
+	}
+	d := startSim(t, s, 11)
+	defer d.Close(context.Background())
+	stream := drainSim(t, s)
+	recGeneral, _ := general.Record()
+	rec11, _ := ch11.Record()
+	rec23, _ := ch23.Record()
+	if !bytes.Equal(stream, append(append([]byte(nil), rec11...), recGeneral...)) {
+		t.Fatalf("channel 11 stream = %x, want selected-channel record before general record", stream)
+	}
+	if err := d.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(context.Background(), 23); err != nil {
+		t.Fatal(err)
+	}
+	stream = drainSim(t, s)
+	if !bytes.Equal(stream, rec23) {
+		t.Fatalf("channel 23 stream = %x, want %x", stream, rec23)
+	}
+}
+
 func TestSimMalformedBadCRCUnknownRecords(t *testing.T) {
 	s := NewSim()
 	s.ReadyPolls = 0
