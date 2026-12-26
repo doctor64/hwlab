@@ -63,6 +63,41 @@ func TestClockMapDetectsReboot(t *testing.T) {
 	}
 }
 
+func TestClockMapNsPreservesSubMicrosecondTiming(t *testing.T) {
+	c := NewClockMap()
+	const offset = 5_000_000
+	t0 := c.MapNs(1000, 1000+offset)
+	t1 := c.MapNs(1250, 1250+offset)
+	if t1-t0 != 250 {
+		t.Fatalf("ns mapping lost resolution: delta = %d, want 250", t1-t0)
+	}
+
+	// Map must be exactly MapNs(devUs*1000).
+	a, b := NewClockMap(), NewClockMap()
+	for i := int64(0); i < 50; i++ {
+		devUs := 1_000_000 + i*10_000
+		host := devUs*1000 + 8_000_000 + (i*7919)%100_000
+		if got, want := a.Map(devUs, host), b.MapNs(devUs*1000, host); got != want {
+			t.Fatalf("sample %d: Map=%d, MapNs=%d", i, got, want)
+		}
+	}
+}
+
+func TestClockMapNsRebootThreshold(t *testing.T) {
+	c := NewClockMap()
+	c.MapNs(2_000_000_000, 10_000_000_000)
+	// A sub-second backwards step is not a reboot.
+	c.MapNs(1_500_000_000, 11_000_000_000)
+	if c.Stats().Resets != 0 {
+		t.Fatalf("sub-second step counted as reset: %d", c.Stats().Resets)
+	}
+	// A jump back by more than one second is a reboot.
+	c.MapNs(100_000_000, 12_000_000_000)
+	if c.Stats().Resets != 1 {
+		t.Fatalf("resets = %d, want 1", c.Stats().Resets)
+	}
+}
+
 // Messages can be minutes apart. The offset seen before a pause says nothing
 // about the time after it, and used to stamp events before they happened.
 func TestClockMapForgetsOldOffsets(t *testing.T) {
