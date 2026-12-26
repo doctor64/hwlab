@@ -2,6 +2,7 @@ package cc2531
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -195,5 +196,52 @@ func TestScanValidationDoesNotOpenDevice(t *testing.T) {
 	}
 	if openCalls != 0 {
 		t.Fatalf("invalid scan opened device %d times", openCalls)
+	}
+}
+
+// stopFailPort fails the first N stop requests to exercise cleanup retries.
+type stopFailPort struct {
+	*protocol.Sim
+	stopFailures int
+	stopErr      error
+}
+
+func (p *stopFailPort) ControlOut(ctx context.Context, rt, req uint8, value, index uint16, data []byte) error {
+	if req == protocol.RequestStop && p.stopFailures > 0 {
+		p.stopFailures--
+		return p.stopErr
+	}
+	return p.Sim.ControlOut(ctx, rt, req, value, index, data)
+}
+
+func TestScanCancellationReportsStopFailureAndRetriesClose(t *testing.T) {
+	s := protocol.NewSim()
+	s.ReadyPolls = 0
+	stopErr := errors.New("stop failed")
+	port := &stopFailPort{Sim: s, stopFailures: 1, stopErr: stopErr}
+	p := NewWith(func() []Entry { return []Entry{testEntry()} }, func(Entry, int, usb.OpenOptions) (usb.Port, error) {
+		return port, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{
+		DeviceId: testID, Capability: pluginv1.CapPacketCapture, Method: "scan",
+		Args: scanArgs(t, map[string]any{"channels": "15", "dwell_ms": 5000.0}),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("scan err = %v, want deadline exceeded", err)
+	}
+	if !strings.Contains(err.Error(), "stop scan channel 15") || !strings.Contains(err.Error(), stopErr.Error()) {
+		t.Fatalf("scan err = %v, want joined stop failure", err)
+	}
+	// The deferred Close retried Stop after the first failure and powered off.
+	if s.Receiving() || port.stopFailures != 0 || s.CloseCount() != 1 {
+		t.Fatalf("sim after scan: receiving=%v stopFailures=%d closes=%d", s.Receiving(), port.stopFailures, s.CloseCount())
+	}
+	p.mu.Lock()
+	busy := p.busy[testID]
+	p.mu.Unlock()
+	if busy {
+		t.Fatal("failed scan left device busy")
 	}
 }

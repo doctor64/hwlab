@@ -258,19 +258,26 @@ func (d *Device) fail(ctx context.Context, cause error) error {
 // even if the first fails. It is a no-op when neither configuration nor
 // capture was started. It deliberately uses a context detached from the
 // caller's cancellation and bounded by StopTimeout.
+//
+// State flags are cleared only for commands that succeed, so a later Stop or
+// Close retries cleanup after a failed transfer instead of assuming the radio
+// is stopped.
 func (d *Device) Stop(_ context.Context) error {
 	if !d.started && !d.powered {
 		return nil
 	}
-	d.started, d.powered = false, false
 	cctx, cancel := context.WithTimeout(context.Background(), d.StopTimeout)
 	defer cancel()
 	var errs []error
 	if err := d.controlOut(cctx, RequestStop, 0, 0, nil); err != nil {
 		errs = append(errs, fmt.Errorf("cc2531: stop: %w", err))
+	} else {
+		d.started = false
 	}
 	if err := d.controlOut(cctx, RequestPower, 0, 0, nil); err != nil {
 		errs = append(errs, fmt.Errorf("cc2531: power off: %w", err))
+	} else {
+		d.powered = false
 	}
 	return errors.Join(errs...)
 }

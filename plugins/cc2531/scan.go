@@ -173,14 +173,24 @@ func (p *Plugin) scan(ctx context.Context, deviceID string, args map[string]any)
 		st.elapsed = time.Since(t0)
 		cancel()
 		stopErr := dev.Stop(context.Background())
+		if stopErr != nil {
+			stopErr = status.Errorf(codes.Unavailable, "stop scan channel %d: %v", ch, stopErr)
+		}
 		if ctx.Err() != nil {
+			if stopErr != nil {
+				return nil, errors.Join(ctx.Err(), stopErr)
+			}
 			return nil, ctx.Err()
 		}
 		if readErr != nil {
-			return nil, status.Errorf(codes.Unavailable, "scan channel %d: %v", ch, readErr)
+			err := status.Errorf(codes.Unavailable, "scan channel %d: %v", ch, readErr)
+			if stopErr != nil {
+				return nil, errors.Join(err, stopErr)
+			}
+			return nil, err
 		}
 		if stopErr != nil {
-			return nil, status.Errorf(codes.Unavailable, "stop scan channel %d: %v", ch, stopErr)
+			return nil, stopErr
 		}
 		row := map[string]any{
 			"channel":       float64(ch),

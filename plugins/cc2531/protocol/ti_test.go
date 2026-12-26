@@ -319,12 +319,40 @@ func TestCloseReleasesEvenIfStopFails(t *testing.T) {
 	if p.closed != 1 {
 		t.Fatalf("port closed %d times, want 1", p.closed)
 	}
-	p.closeErr = nil
-	if err := d.Close(context.Background()); err != nil {
-		t.Fatalf("second Close: %v", err)
+	if !d.Started() {
+		t.Fatal("failed Stop cleared Started before cleanup succeeded")
 	}
-	if p.closed != 2 {
-		t.Fatalf("second Close closed port %d times total", p.closed)
+}
+
+func TestFailedStopRetriedByLaterClose(t *testing.T) {
+	stopErr := errors.New("stop failed")
+	powerErr := errors.New("power failed")
+	p := newFakePort()
+	d := newTestDevice(p)
+	if err := d.Start(context.Background(), 15); err != nil {
+		t.Fatal(err)
+	}
+	p.failOut = map[uint8]error{RequestStop: stopErr, RequestPower: powerErr}
+	if err := d.Stop(context.Background()); !errors.Is(err, stopErr) || !errors.Is(err, powerErr) {
+		t.Fatalf("Stop err = %v, want stop and power failures", err)
+	}
+	if !d.Started() {
+		t.Fatal("failed Stop cleared Started before cleanup succeeded")
+	}
+	// Close retries the failed cleanup on the still-open port.
+	p.failOut = nil
+	before := len(p.calls)
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatalf("Close after failed Stop: %v", err)
+	}
+	if got := outReqs(p.calls[before:]); !bytes.Equal(got, []uint8{RequestStop, RequestPower}) {
+		t.Fatalf("retry cleanup = %v, want stop and power-off", got)
+	}
+	if d.Started() {
+		t.Fatal("Started still true after successful retry")
+	}
+	if p.closed != 1 {
+		t.Fatalf("port closed %d times, want 1", p.closed)
 	}
 }
 
