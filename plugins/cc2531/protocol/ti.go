@@ -64,10 +64,8 @@ type Device struct {
 	port usb.Port
 
 	// BulkIn is the descriptor's bulk IN endpoint address (0x83 on the
-	// reference dongle) and MaxPacket its wMaxPacketSize. They are kept here
-	// for the frame-stream parser.
-	BulkIn    uint8
-	MaxPacket int
+	// reference dongle).
+	BulkIn uint8
 
 	// ReadyTimeout bounds the ready-status polling loop; PollInterval is the
 	// delay between polls.
@@ -86,9 +84,9 @@ type Device struct {
 
 // New wraps a claimed interface-0 port. The caller keeps responsibility for
 // Close, which best-effort stops the radio and releases the interface.
-func New(port usb.Port, bulkIn uint8, maxPacket int) *Device {
+func New(port usb.Port, bulkIn uint8) *Device {
 	return &Device{
-		port: port, BulkIn: bulkIn, MaxPacket: maxPacket,
+		port: port, BulkIn: bulkIn,
 		ReadyTimeout: 2 * time.Second, PollInterval: 10 * time.Millisecond,
 		CommandTimeout: 2 * time.Second, StopTimeout: time.Second,
 	}

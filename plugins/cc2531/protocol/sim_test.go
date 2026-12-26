@@ -11,7 +11,7 @@ import (
 )
 
 func newSimDevice(s *Sim) *Device {
-	d := New(s, 0x83, 64)
+	d := New(s, 0x83)
 	d.PollInterval = time.Millisecond
 	d.ReadyTimeout = 100 * time.Millisecond
 	d.CommandTimeout = 100 * time.Millisecond

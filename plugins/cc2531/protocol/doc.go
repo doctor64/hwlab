@@ -61,7 +61,11 @@
 // of 1/32 us (31.25 ns). It wraps every 134.217728 s and must be extended
 // before mapping to session time.
 //
-// The sanitized live fixture is testdata/real-cc2531-sniffer/protocol.json.
-// Its MAC frames are synthetic; control replies, record layout, timestamps,
-// tick rollover and status bytes come from the device.
+// The sanitized live protocol fixture is
+// testdata/real-cc2531-sniffer/protocol.json. Its MAC frames are synthetic;
+// control replies, record layout, timestamps, tick rollover and status bytes
+// come from the device. The recorded session fixture under
+// testdata/real-cc2531-sniffer/2026-12-26T194502Z-cc2531-live/ backs offline
+// timeline and pcapng replay with synthetic MAC frames and a fictional
+// topology id.
 package protocol

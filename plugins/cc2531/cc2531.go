@@ -11,7 +11,6 @@ package cc2531
 import (
 	"context"
 	"fmt"
-	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -63,7 +62,6 @@ type Plugin struct {
 	dec  *decode.Tshark
 
 	mu   sync.Mutex
-	cfg  map[string]map[string]any
 	busy map[string]bool
 }
 
@@ -76,7 +74,7 @@ func New() *Plugin {
 func NewWith(l Lister, o Opener) *Plugin {
 	return &Plugin{
 		list: l, open: o, dec: &decode.Tshark{},
-		cfg: map[string]map[string]any{}, busy: map[string]bool{},
+		busy: map[string]bool{},
 	}
 }
 
@@ -206,6 +204,7 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 				"sysname":      e.Dev.SysName,
 				"interface":    strconv.Itoa(e.Interface),
 				"bulk_in":      fmt.Sprintf("0x%02x", e.BulkIn),
+				"max_packet":   strconv.Itoa(e.MaxPacket),
 			},
 		})
 	}
@@ -262,24 +261,15 @@ func validateConfig(cfg map[string]any) (int, bool, error) {
 
 // OpenDevice implements pluginsdk.Plugin; it validates configuration only and
 // never touches the device.
-func (p *Plugin) OpenDevice(_ context.Context, id string, cfg map[string]any) error {
+func (p *Plugin) OpenDevice(_ context.Context, _ string, cfg map[string]any) error {
 	if _, _, err := validateConfig(cfg); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.cfg[id] = maps.Clone(cfg)
 	return nil
 }
 
-// CloseDevice implements pluginsdk.Plugin; it clears configuration without
-// sending anything to the device.
-func (p *Plugin) CloseDevice(_ context.Context, id string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	delete(p.cfg, id)
-	return nil
-}
+// CloseDevice implements pluginsdk.Plugin; it performs no device I/O.
+func (p *Plugin) CloseDevice(_ context.Context, _ string) error { return nil }
 
 func (p *Plugin) acquire(id string) (func(), error) {
 	p.mu.Lock()

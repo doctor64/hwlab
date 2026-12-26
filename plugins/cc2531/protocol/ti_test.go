@@ -83,7 +83,7 @@ func (p *fakePort) Close() error {
 }
 
 func newTestDevice(p *fakePort) *Device {
-	d := New(p, 0x83, 64)
+	d := New(p, 0x83)
 	d.PollInterval = time.Millisecond
 	d.ReadyTimeout = 100 * time.Millisecond
 	d.CommandTimeout = 100 * time.Millisecond
@@ -369,11 +369,11 @@ func TestAlreadyStarted(t *testing.T) {
 
 func TestReadRequiresBulkInEndpoint(t *testing.T) {
 	p := newFakePort()
-	d := New(p, 0, 64)
+	d := New(p, 0)
 	if _, err := d.Read(context.Background(), time.Millisecond); err == nil {
 		t.Fatal("Read with no bulk IN endpoint succeeded")
 	}
-	d = New(p, 0x83, 64)
+	d = New(p, 0x83)
 	if _, err := d.Read(context.Background(), time.Millisecond); !errors.Is(err, usb.ErrTimeout) {
 		t.Fatalf("Read err = %v, want ErrTimeout from fake port", err)
 	}

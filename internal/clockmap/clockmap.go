@@ -1,5 +1,5 @@
 // Package clockmap maps a device timer onto the hwlab session timeline from
-// per-message host receive times (shared by the nrf802154 and wstk plugins).
+// per-message host receive times (shared by the nrf802154, cc2531 and wstk plugins).
 package clockmap
 
 import (

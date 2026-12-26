@@ -59,7 +59,7 @@ receive-only; Bumblebee firmware capture/injection is Phase 2.
 1. Give your user access to the USB device (or install a udev rule):
 
    ```sh
-   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="0451", ATTR{idProduct}=="16ae", MODE="0666"' | \
+   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="0451", ATTR{idProduct}=="16ae", TAG+="uaccess"' | \
      sudo tee /etc/udev/rules.d/99-cc2531-sniffer.rules
    sudo udevadm control --reload-rules
    sudo udevadm trigger --attr-match=idVendor=0451 --attr-match=idProduct=16ae

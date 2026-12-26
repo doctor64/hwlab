@@ -115,7 +115,7 @@ func (p *Plugin) scan(ctx context.Context, deviceID string, args map[string]any)
 		_ = port.Close()
 		return nil, err
 	}
-	dev := protocol.New(port, entry.BulkIn, entry.MaxPacket)
+	dev := protocol.New(port, entry.BulkIn)
 	defer func() {
 		if cerr := dev.Close(context.Background()); cerr != nil {
 			if retErr == nil {

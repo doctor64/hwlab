@@ -101,7 +101,7 @@ func (p *Plugin) StartCapture(ctx context.Context, req pluginsdk.CaptureRequest,
 		release()
 		return nil, nil, err
 	}
-	dev := protocol.New(port, entry.BulkIn, entry.MaxPacket)
+	dev := protocol.New(port, entry.BulkIn)
 	fail := func(err error) (pluginsdk.Capture, *pluginsdk.CaptureStart, error) {
 		_ = dev.Close(context.Background())
 		release()

@@ -188,7 +188,7 @@ func TestListDevicesIdentityAndCapabilities(t *testing.T) {
 		"vid": "0451", "pid": "16ae", "product": "CC2531 USB Dongle",
 		"firmware": FirmwareTI, "receive_only": "true",
 		"usb_bus": "1", "usb_address": "39", "sysname": "1-4",
-		"interface": "0", "bulk_in": "0x83",
+		"interface": "0", "bulk_in": "0x83", "max_packet": "64",
 	}
 	for k, v := range want {
 		if props[k] != v {
