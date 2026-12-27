@@ -152,6 +152,12 @@ strictly parseable `L` reply.
   above the voltage limit because the clamped `V` readback cannot confirm the
   setpoint. A status that never confirms the command returns `setpoint status
   not updated (not confirmed)` instead of silently returning the old snapshot.
+  Writes use `serialio.WriteAll`, and failures after any bytes of a mutating
+  command were written (including partial writes, timeouts/malformed replies
+  during confirmation, and stale verification) carry the `SENT_RESULT_UNKNOWN`
+  marker so the core reports `UNKNOWN_OUTCOME` rather than a retryable
+  failure. Failures before any bytes are sent (validation, preflight reads,
+  zero-byte writes, canceled context) remain ordinary retryable errors.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port

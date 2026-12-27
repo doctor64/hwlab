@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/faronov/hwlab/internal/serialio"
 	"github.com/faronov/hwlab/plugins/psp/protocol"
 	"github.com/faronov/hwlab/plugins/uart"
 )
@@ -45,6 +46,40 @@ const (
 	probeAttempts   = 3
 	probeRetryDelay = 100 * time.Millisecond
 )
+
+// ResultUnknown is the error-text marker for a failure after at least part of
+// a mutating command was written: the device may have acted on it, so the
+// core classifies the call as UNKNOWN_OUTCOME instead of a retryable error.
+const ResultUnknown = "SENT_RESULT_UNKNOWN"
+
+var errResultUnknown = errors.New(ResultUnknown)
+
+func markResultUnknown(err error) error {
+	if err == nil || errors.Is(err, errResultUnknown) {
+		return err
+	}
+	return fmt.Errorf("%w: command was sent, result unknown: %w", errResultUnknown, err)
+}
+
+// writeError records whether any bytes of a failed write reached the port.
+type writeError struct {
+	sent bool
+	err  error
+}
+
+func (e *writeError) Error() string { return e.err.Error() }
+func (e *writeError) Unwrap() error { return e.err }
+
+func sentErr(sent bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	var we *writeError
+	if sent || (errors.As(err, &we) && we.sent) {
+		return markResultUnknown(err)
+	}
+	return err
+}
 
 // Port is the serial line the PSP plugin needs. plugins/uart's Port satisfies
 // it (pure Go, no cgo).
@@ -183,12 +218,18 @@ func (d *device) executeCtx(ctx context.Context, command string) (protocol.Statu
 	if err := ctx.Err(); err != nil {
 		return protocol.Status{}, err
 	}
+	sent := false
 	if command != "" {
 		if err := d.writeLocked(command); err != nil {
-			return protocol.Status{}, err
+			return protocol.Status{}, sentErr(sent, err)
 		}
+		sent = true
 	}
-	return d.statusLockedCtx(ctx)
+	st, err := d.statusLockedCtx(ctx)
+	if err != nil {
+		return protocol.Status{}, sentErr(sent, err)
+	}
+	return st, nil
 }
 
 // executeVerifiedCtx sends an idempotent setpoint command and verifies the
@@ -201,22 +242,24 @@ func (d *device) executeVerifiedCtx(ctx context.Context, command, target string,
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	sent := false
 	var last protocol.Status
 	for attempt := 0; attempt < setpointVerifyAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return protocol.Status{}, err
+			return protocol.Status{}, sentErr(sent, err)
 		}
 		if err := d.writeLocked(command); err != nil {
-			return protocol.Status{}, err
+			return protocol.Status{}, sentErr(sent, err)
 		}
+		sent = true
 		deadline := time.Now().Add(setpointVerifyTimeout)
 		for {
 			if err := ctx.Err(); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
 			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
-				return protocol.Status{}, fmt.Errorf("read status after %s: %w", target, err)
+				return protocol.Status{}, sentErr(sent, fmt.Errorf("read status after %s: %w", target, err))
 			}
 			last = st
 			if verify(st) {
@@ -226,11 +269,11 @@ func (d *device) executeVerifiedCtx(ctx context.Context, command, target string,
 				break
 			}
 			if err := sleepContext(ctx, setpointVerifyPoll); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
 		}
 	}
-	return last, fmt.Errorf("setpoint status not updated (not confirmed) after %d commands (%s; last L reply %q)", setpointVerifyAttempts, target, last.Reply)
+	return last, sentErr(sent, fmt.Errorf("setpoint status not updated (not confirmed) after %d commands (%s; last L reply %q)", setpointVerifyAttempts, target, last.Reply))
 }
 
 // setOutput sends KOE/KOD and verifies the output_on flag in the subsequent
@@ -261,45 +304,48 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 		cmd = protocol.OutputOn()
 		target = "on"
 	}
+	sent := false
 	var last protocol.Status
 	for attempt := 0; attempt < outputVerifyAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return protocol.Status{}, err
+			return protocol.Status{}, sentErr(sent, err)
 		}
 		if attempt > 0 && on && last.CurrentA > residualCurrentThresholdA {
 			// After a KOD the flag turns off before the current readback
 			// clears (~0.009-0.011 A); KOE is ignored in that state, and a
 			// second KOD clears it to 0.000. Do that before retrying KOE.
 			if err := d.writeLocked(protocol.OutputOff()); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
+			sent = true
 			if err := sleepContext(ctx, outputOffSettle); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
 			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
-				return protocol.Status{}, fmt.Errorf("clear residual output-off state: %w", err)
+				return protocol.Status{}, sentErr(sent, fmt.Errorf("clear residual output-off state: %w", err))
 			}
 			last = st
 		}
 		if err := d.writeLocked(cmd); err != nil {
-			return protocol.Status{}, err
+			return protocol.Status{}, sentErr(sent, err)
 		}
+		sent = true
 		if !on {
 			// The output-off relay/status changes ~0.3-0.4 s after KOD; an
 			// immediate L would return the stale output_on value.
 			if err := sleepContext(ctx, outputOffSettle); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
 		}
 		deadline := time.Now().Add(outputVerifyTimeout)
 		for {
 			if err := ctx.Err(); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
 			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
-				return protocol.Status{}, fmt.Errorf("read status after output %s: %w", target, err)
+				return protocol.Status{}, sentErr(sent, fmt.Errorf("read status after output %s: %w", target, err))
 			}
 			last = st
 			if on {
@@ -323,11 +369,11 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 				break
 			}
 			if err := sleepContext(ctx, outputVerifyPoll); err != nil {
-				return protocol.Status{}, err
+				return protocol.Status{}, sentErr(sent, err)
 			}
 		}
 	}
-	return last, fmt.Errorf("output did not switch %s after %d commands (status output_on=%v)", target, outputVerifyAttempts, last.OutputOn)
+	return last, sentErr(sent, fmt.Errorf("output did not switch %s after %d commands (status output_on=%v)", target, outputVerifyAttempts, last.OutputOn))
 }
 
 func (d *device) statusLockedCtx(ctx context.Context) (protocol.Status, error) {
@@ -346,8 +392,9 @@ func (d *device) writeLocked(command string) error {
 	if err := d.port.ResetInput(); err != nil {
 		return fmt.Errorf("flush input: %w", err)
 	}
-	if _, err := io.WriteString(d.port, command); err != nil {
-		return fmt.Errorf("write command: %w", err)
+	n, _, err := serialio.WriteAll(d.port, []byte(command))
+	if err != nil {
+		return &writeError{sent: n > 0, err: fmt.Errorf("write command (%d of %d bytes): %w", n, len(command), err)}
 	}
 	return nil
 }

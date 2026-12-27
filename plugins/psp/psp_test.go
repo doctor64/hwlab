@@ -488,6 +488,9 @@ type scriptedPort struct {
 	readFail      error // Read error while tx is empty (before timeout)
 	closeFail     error // Close error
 	afterWrite    func(cmd string)
+	// writeFailOn can fail one command after consuming n bytes, for partial
+	// and zero-byte write tests.
+	writeFailOn func(cmd string) (int, error)
 }
 
 func (s *scriptedPort) Write(p []byte) (int, error) {
@@ -506,6 +509,11 @@ func (s *scriptedPort) Write(p []byte) (int, error) {
 		}
 		cmd := string(s.buf)
 		s.buf = s.buf[:0]
+		if s.writeFailOn != nil {
+			if n, err := s.writeFailOn(cmd); err != nil {
+				return n, err
+			}
+		}
 		s.writes = append(s.writes, cmd)
 		if s.reply != nil {
 			if r := s.reply(cmd); r != "" {
@@ -938,6 +946,142 @@ func TestOpenReplacesExistingDevice(t *testing.T) {
 	if err := p.CloseDevice(ctx, "missing"); err != nil {
 		t.Errorf("close unknown: %v", err)
 	}
+}
+
+func TestUnknownOutcomeMarkerOnlyAfterSent(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I0.10P002F000010\r\n"
+	open := func(t *testing.T, sp *scriptedPort) *Plugin {
+		t.Helper()
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.CloseDevice(context.Background(), "psu") })
+		return p
+	}
+
+	t.Run("lost reply after SV", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls <= 2 {
+				return good // probe and set_voltage preflight
+			}
+			return "" // SV was sent, then the verification reply is lost
+		}}
+		p := open(t, sp)
+		_, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "command was sent, result unknown") {
+			t.Errorf("lost reply after SV err = %v, want Unavailable with %s and sent/result unknown", err, ResultUnknown)
+		}
+	})
+
+	t.Run("failed before any bytes sent", func(t *testing.T) {
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return good
+			}
+			return ""
+		}, writeFailOn: func(cmd string) (int, error) {
+			if strings.HasPrefix(cmd, "SV ") {
+				return 0, errors.New("write boom")
+			}
+			return 0, nil
+		}}
+		p := open(t, sp)
+		_, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+		if status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "write boom") {
+			t.Errorf("zero-byte write err = %v, want plain Unavailable without %s", err, ResultUnknown)
+		}
+	})
+
+	t.Run("partial write is unknown", func(t *testing.T) {
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return good
+			}
+			return ""
+		}, writeFailOn: func(cmd string) (int, error) {
+			if strings.HasPrefix(cmd, "SV ") {
+				return 1, errors.New("partial write boom")
+			}
+			return 0, nil
+		}}
+		p := open(t, sp)
+		_, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "1 of 9 bytes") {
+			t.Errorf("partial write err = %v, want Unavailable with %s and byte count", err, ResultUnknown)
+		}
+	})
+
+	t.Run("preflight timeout before SV", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return good // probe
+			}
+			return "" // preflight status times out before SV
+		}}
+		p := open(t, sp)
+		_, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+		if status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), ResultUnknown) {
+			t.Errorf("preflight timeout err = %v, want plain Unavailable without %s", err, ResultUnknown)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L|L" {
+			t.Errorf("writes = %v, want probe and preflight L only", writes)
+		}
+	})
+
+	t.Run("lost reply after KOE", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return good // probe
+			}
+			return "" // KOE was sent, then L is lost
+		}}
+		p := open(t, sp)
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) {
+			t.Errorf("lost reply after KOE err = %v, want Unavailable with %s", err, ResultUnknown)
+		}
+	})
+
+	t.Run("safe status timeout is not marked", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return good // probe
+			}
+			return "" // read-only status times out
+		}}
+		p := open(t, sp)
+		_, err := invoke(t, p, "psu", "status", nil)
+		if status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), ResultUnknown) {
+			t.Errorf("status timeout err = %v, want plain Unavailable without %s", err, ResultUnknown)
+		}
+	})
 }
 
 func TestInvokePortErrorsAndRecovery(t *testing.T) {
@@ -2262,8 +2406,9 @@ func TestSetpointVerificationRetriesAndFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = invoke(t, p2, "psu", "set_voltage_limit", map[string]any{"v": 12.0})
-	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "setpoint status not updated") {
-		t.Errorf("stale status err = %v", err)
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "setpoint status not updated") ||
+		!strings.Contains(err.Error(), ResultUnknown) {
+		t.Errorf("stale status err = %v, want Unavailable with setpoint status not updated and %s", err, ResultUnknown)
 	}
 	_ = p2.CloseDevice(context.Background(), "psu")
 }

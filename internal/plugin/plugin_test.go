@@ -169,9 +169,13 @@ func TestInterruptedDangerousCallHasAnUnknownOutcome(t *testing.T) {
 		"connection lost": fmt.Errorf("x: %w", ErrLost),
 		"handler panic":   status.Error(codes.Internal, "plugin panic: index out of range"),
 		"probe unplugged": status.Error(codes.Unavailable, "DEVICE_GONE: read: no such device"),
+		"sent reply lost": status.Error(codes.Unavailable, "SENT_RESULT_UNKNOWN: command was sent, result unknown: no reply within 2s"),
 	} {
 		if !unknown(Outcome(context.Background(), true, "x", err)) {
 			t.Errorf("%s is not an unknown outcome", name)
 		}
+	}
+	if err := Outcome(context.Background(), true, "x", status.Error(codes.Unavailable, "write command (0 of 9 bytes): write boom")); err == nil || unknown(err) {
+		t.Errorf("failure before sending was treated as an unknown outcome: %v", err)
 	}
 }

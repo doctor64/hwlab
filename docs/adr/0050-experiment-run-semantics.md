@@ -60,7 +60,8 @@ not a device that only steps use.
 jobs. The CLI cleans up after a failed command as well.
 
 **Unknown outcome.** A dangerous call that got no orderly answer (crash, lost
-connection, device gone, cut off) is `UNKNOWN_OUTCOME`: not retryable, with the
+connection, device gone, cut off, or a plugin reporting that a command was sent
+without a confirmed result) is `UNKNOWN_OUTCOME`: not retryable, with the
 advice to read the state back. It never satisfies `expect_failure`.
 
 ## Consequences
