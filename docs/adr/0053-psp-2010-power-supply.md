@@ -152,8 +152,13 @@ strictly parseable `L` reply.
   `CloseDevice`/`off_on_close` keep a bounded background timeout so turning the
   output off is not skipped just because the caller canceled.
 - One command/status exchange at a time per device; input flushed before each
-  write; no retry after timeout (a late reply would desynchronise). Default
-  timeout is 2 s because an `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
+  write. After an abandoned exchange (timeout, cancellation, read error or
+  malformed terminator), the link is marked out of step and the next command
+  first resynchronises with a distinct read-only query (`B`, or `Q` after a
+  failed `B`) while discarding late or partial `L` lines; if resynchronisation
+  fails, the next command is refused with `serial link out of step` instead of
+  pairing a stale reply with a new request. Default timeout is 2 s because an
+  `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
 - Setpoint commands (`SV`/`SU`/`SI`/`SP`) are idempotent and verified after
   sending: bounded polling/retries check the expected `L` field (`SU` exact
   voltage limit, `SI` exact current limit, `SP` requested/capacity-clamped

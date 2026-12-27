@@ -122,6 +122,10 @@ type device struct {
 	timeout time.Duration
 	// offOnClose sends KOD before the port closes, for experiments that opt in.
 	offOnClose bool
+	// desynced records that an exchange was abandoned before its complete
+	// reply was consumed; the next command must resynchronise first.
+	desynced   bool
+	desyncFrom string
 
 	mu sync.Mutex // serialises commands and status exchanges
 }
@@ -228,7 +232,7 @@ func (d *device) executeCtx(ctx context.Context, command string) (protocol.Statu
 	}
 	sent := false
 	if command != "" {
-		if err := d.writeLocked(command); err != nil {
+		if err := d.writeLockedCtx(ctx, command); err != nil {
 			return protocol.Status{}, sentErr(sent, err)
 		}
 		sent = true
@@ -256,7 +260,7 @@ func (d *device) executeVerifiedCtx(ctx context.Context, command, target string,
 		if err := ctx.Err(); err != nil {
 			return protocol.Status{}, sentErr(sent, err)
 		}
-		if err := d.writeLocked(command); err != nil {
+		if err := d.writeLockedCtx(ctx, command); err != nil {
 			return protocol.Status{}, sentErr(sent, err)
 		}
 		sent = true
@@ -330,7 +334,7 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 			// After a KOD the flag turns off before the current readback
 			// clears (~0.009-0.011 A); KOE is ignored in that state, and a
 			// second KOD clears it to 0.000. Do that before retrying KOE.
-			if err := d.writeLocked(protocol.OutputOff()); err != nil {
+			if err := d.writeLockedCtx(ctx, protocol.OutputOff()); err != nil {
 				return fail(err)
 			}
 			sent = true
@@ -343,7 +347,7 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 			}
 			last = st
 		}
-		if err := d.writeLocked(cmd); err != nil {
+		if err := d.writeLockedCtx(ctx, cmd); err != nil {
 			if on && writeMayHaveSent(err) {
 				koeSent = true
 			}
@@ -423,6 +427,22 @@ func (d *device) statusLockedCtx(ctx context.Context) (protocol.Status, error) {
 }
 
 func (d *device) writeLocked(command string) error {
+	return d.writeLockedCtx(context.Background(), command)
+}
+
+func (d *device) writeLockedCtx(ctx context.Context, command string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d.desynced {
+		if err := d.resyncLocked(ctx); err != nil {
+			return err
+		}
+	}
+	return d.rawWriteLocked(command)
+}
+
+func (d *device) rawWriteLocked(command string) error {
 	if err := d.port.ResetInput(); err != nil {
 		return fmt.Errorf("flush input: %w", err)
 	}
@@ -433,9 +453,60 @@ func (d *device) writeLocked(command string) error {
 	return nil
 }
 
+func (d *device) markDesynced(command string) {
+	d.desynced = true
+	d.desyncFrom = command
+}
+
+// resyncQuery picks a read-only query whose reply format cannot be mistaken
+// for a late/partial L status reply (L has no B or Q field).
+func (d *device) resyncQuery() (string, func(string) bool) {
+	if strings.HasPrefix(strings.TrimSpace(d.desyncFrom), "B") {
+		return protocol.QueryOffsetStatus(), func(line string) bool {
+			_, _, err := protocol.ParseOffsetStatus(line)
+			return err == nil
+		}
+	}
+	return protocol.QueryOffsetPlus(), func(line string) bool {
+		_, err := protocol.ParseOffsetPlus(line)
+		return err == nil
+	}
+}
+
+func (d *device) resyncLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	command, accept := d.resyncQuery()
+	if _, err := d.rawExchangeLocked(ctx, command, accept); err != nil {
+		return fmt.Errorf("serial link out of step after an abandoned reply; resynchronization failed: %w", err)
+	}
+	d.desynced = false
+	d.desyncFrom = ""
+	return nil
+}
+
+func (d *device) rawExchangeLocked(ctx context.Context, command string, accept func(string) bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := d.rawWriteLocked(command); err != nil {
+		if writeMayHaveSent(err) {
+			d.markDesynced(command)
+		}
+		return "", err
+	}
+	line, err := d.readReplyLineLocked(ctx, accept)
+	if err != nil {
+		d.markDesynced(command)
+		return "", err
+	}
+	return line, nil
+}
+
 // queryLocked writes one command and reads one response line. One command is
-// outstanding at a time; no retry is attempted after a timeout because a late
-// reply would desynchronise the next exchange.
+// outstanding at a time; after an abandoned exchange the link is marked out of
+// step and the next query resynchronises before sending anything.
 func (d *device) queryLocked(command string) (string, error) {
 	return d.queryLockedCtx(context.Background(), command)
 }
@@ -444,9 +515,15 @@ func (d *device) queryLockedCtx(ctx context.Context, command string) (string, er
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := d.writeLocked(command); err != nil {
-		return "", err
+	if d.desynced {
+		if err := d.resyncLocked(ctx); err != nil {
+			return "", err
+		}
 	}
+	return d.rawExchangeLocked(ctx, command, nil)
+}
+
+func (d *device) readReplyLineLocked(ctx context.Context, accept func(string) bool) (string, error) {
 	deadline := time.Now().Add(d.timeout)
 	ctxDeadline := false
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
@@ -507,9 +584,20 @@ func (d *device) queryLockedCtx(ctx context.Context, command string) (string, er
 		if len(buf) > maxReplyBytes {
 			return "", fmt.Errorf("reply exceeds %d bytes", maxReplyBytes)
 		}
-		if idx := bytes.IndexByte(buf, '\n'); idx >= 0 {
+		for {
+			idx := bytes.IndexByte(buf, '\n')
+			if idx < 0 {
+				break
+			}
 			line := string(buf[:idx+1])
-			return protocol.StripTerminator(line)
+			buf = buf[idx+1:]
+			stripped, err := protocol.StripTerminator(line)
+			if err != nil {
+				return "", err
+			}
+			if accept == nil || accept(stripped) {
+				return stripped, nil
+			}
 		}
 	}
 }

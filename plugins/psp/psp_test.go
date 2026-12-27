@@ -1251,8 +1251,11 @@ func TestUnknownOutcomeMarkerOnlyAfterSent(t *testing.T) {
 func TestInvokePortErrorsAndRecovery(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	sp := &scriptedPort{reply: func(cmd string) string {
-		if cmd == "L" {
+		switch cmd {
+		case "L":
 			return good
+		case "B":
+			return "B100\r\n"
 		}
 		return ""
 	}}
@@ -1269,8 +1272,11 @@ func TestInvokePortErrorsAndRecovery(t *testing.T) {
 		sp.mu.Unlock()
 	}
 	goodReply := func(cmd string) string {
-		if cmd == "L" {
+		switch cmd {
+		case "L":
 			return good
+		case "B":
+			return "B100\r\n"
 		}
 		return ""
 	}
@@ -1365,6 +1371,9 @@ func TestTransportFramingRobustness(t *testing.T) {
 		calls := 0
 		modeGood := true
 		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "B" {
+				return "B100\r\n"
+			}
 			if cmd != "L" {
 				return ""
 			}
@@ -1416,6 +1425,130 @@ func TestTransportFramingRobustness(t *testing.T) {
 		}
 		if _, err := invoke(t, p, "psu", "status", nil); err != nil {
 			t.Errorf("second coalesced status after flush: %v", err)
+		}
+		_ = p.CloseDevice(context.Background(), "psu")
+	})
+}
+
+func TestAbandonedExchangeResync(t *testing.T) {
+	const (
+		oldStatus = "V05.00A0.000W000.0U20I0.10P002F000010\r\n"
+		newStatus = "V03.30A0.000W000.0U20I0.10P001F000010\r\n"
+	)
+
+	for name, late := range map[string]string{
+		"full late L":         oldStatus,
+		"partial late L tail": "A0.000W000.0U20I0.10P002F000010\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			sp := &scriptedPort{reply: func(cmd string) string {
+				switch cmd {
+				case "B":
+					return late + "B100\r\n" // stale L arrives before the B reply
+				case "L":
+					calls++
+					switch calls {
+					case 1:
+						return oldStatus // probe
+					case 2:
+						return "" // timed out status
+					default:
+						return newStatus
+					}
+				}
+				return ""
+			}}
+			p := pluginWithPort(sp)
+			if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 30.0}); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+			if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+				t.Fatalf("timed-out status err = %v", err)
+			}
+			res := mustInvoke(t, p, "psu", "status", nil)
+			if res["voltage_v"] != 3.3 {
+				t.Errorf("status after resync = %#v, want fresh 3.3 V, not stale 5.0 V", res)
+			}
+			sp.mu.Lock()
+			writes := append([]string(nil), sp.writes...)
+			sp.mu.Unlock()
+			if strings.Join(writes, "|") != "L|L|B|L" {
+				t.Errorf("writes = %v, want probe L, timed-out L, resync B, fresh L", writes)
+			}
+		})
+	}
+
+	t.Run("failed resync refuses before next command", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				calls++
+				if calls == 1 {
+					return oldStatus
+				}
+			}
+			return "" // no B resync reply and no further L
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 30.0}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+			t.Fatalf("timed-out status err = %v", err)
+		}
+		_, err := invoke(t, p, "psu", "status", nil)
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "out of step") {
+			t.Errorf("status with failed resync err = %v, want Unavailable out of step", err)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L|L|B" {
+			t.Errorf("writes = %v, want probe L, timed-out L, resync B only (no next L)", writes)
+		}
+		_ = p.CloseDevice(context.Background(), "psu")
+	})
+
+	t.Run("alternate resync query recovers after B fails", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			switch cmd {
+			case "Q":
+				return "Q0000000\r\n"
+			case "L":
+				calls++
+				switch calls {
+				case 1:
+					return oldStatus
+				case 2:
+					return ""
+				default:
+					return newStatus
+				}
+			}
+			return ""
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 30.0}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+			t.Fatalf("timed-out status err = %v", err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable {
+			t.Fatalf("failed B resync err = %v", err)
+		}
+		res := mustInvoke(t, p, "psu", "status", nil)
+		if res["voltage_v"] != 3.3 {
+			t.Errorf("status after Q resync = %#v, want fresh 3.3 V", res)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L|L|B|Q|L" {
+			t.Errorf("writes = %v, want probe L, timed-out L, failed B, Q resync, fresh L", writes)
 		}
 		_ = p.CloseDevice(context.Background(), "psu")
 	})
@@ -1746,6 +1879,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 			case "KOE":
 				lostNextL = true
 				return ""
+			case "B":
+				return "B100\r\n"
 			case "L":
 				if lostNextL {
 					lostNextL = false
@@ -1768,8 +1903,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|KOE|L|KOD|L" {
-			t.Errorf("writes = %v, want probe, KOE, lost L, rollback KOD, off L", writes)
+		if strings.Join(writes, "|") != "L|KOE|L|B|KOD|L" {
+			t.Errorf("writes = %v, want probe, KOE, lost L, resync B, rollback KOD, off L", writes)
 		}
 	})
 
@@ -1810,6 +1945,9 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 	t.Run("rollback failure says MAY STILL BE ON", func(t *testing.T) {
 		calls := 0
 		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "B" {
+				return "B100\r\n"
+			}
 			if cmd != "L" {
 				return ""
 			}
@@ -1832,8 +1970,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if len(writes) < 5 || writes[1] != "KOE" || writes[3] != "KOD" {
-			t.Errorf("writes = %v, want KOE then rollback KOD attempts", writes)
+		if len(writes) < 6 || writes[1] != "KOE" || writes[3] != "B" || writes[4] != "KOD" {
+			t.Errorf("writes = %v, want KOE, resync B, then rollback KOD attempt", writes)
 		}
 	})
 
@@ -2293,6 +2431,9 @@ func TestInvokeDeadlineInterruptsSlowRead(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	var calls int
 	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "B" {
+			return "B100\r\n"
+		}
 		if cmd != "L" {
 			return ""
 		}
@@ -2330,6 +2471,9 @@ func TestInvokeCancelInterruptsSlowRead(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	var calls int
 	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "B" {
+			return "B100\r\n"
+		}
 		if cmd != "L" {
 			return ""
 		}
