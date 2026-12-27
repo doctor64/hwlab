@@ -75,16 +75,20 @@ compatibility with the 10 mV two-decimal `SV` wire format is not verified on a
 Serial ports are never probed unless configured, matching `scpi`/`modbus`:
 sending `L` to an unknown serial device can disturb it.
 
-- `HWLAB_PSP_HOSTS` lists supplies as comma-separated `name=port[@baud]`
-  (default 2400, 8N1, no flow control), e.g. `psu=/dev/ttyUSB0`. Malformed
-  entries are not silently dropped: parsing returns an error listing every
-  skipped entry while keeping valid entries for diagnostics. Two entries that
-  name the same port (including symlinks/alias spellings via
-  `serialio.SamePort`) are refused, and the duplicate list is rejected by
-  `ListDevices`/`OpenDevice`/transient invokes.
+- `HWLAB_PSP_HOSTS` lists supplies as comma-separated
+  `name=port[@baud][:model]` or `name=port[@baud],model` entries (default baud
+  2400, 8N1, no flow control; default model `psp-2010`), e.g.
+  `psu=/dev/ttyUSB0@2400,psp-603`. The model is stored on the entry, so direct
+  CLI/MCP invokes use that supply's profile without an experiment config;
+  `psp-2010`, `psp-405` and `psp-603` are accepted and unknown models are
+  refused. Malformed entries are not silently dropped: parsing returns an
+  error listing every skipped entry while keeping valid entries for
+  diagnostics. Two entries that name the same port (including symlinks/alias
+  spellings via `serialio.SamePort`) are refused, and the duplicate list is
+  rejected by `ListDevices`/`OpenDevice`/transient invokes.
 - `OpenDevice` accepts `path`/`port`, `baud`, `model` (`psp-2010` default,
   `psp-405`, `psp-603`), `timeout_ms`, `dtr` and `off_on_close` (default
-  false). `path`/`port` may only repeat the selected entry's configured port
+  false); an explicit `model` config overrides the entry's model. `path`/`port` may only repeat the selected entry's configured port
   (`serialio.SamePort`); a different port is refused instead of switching
   another supply, and fake entries have no serial port to override. Example
   config:

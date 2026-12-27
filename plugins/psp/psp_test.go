@@ -102,7 +102,7 @@ func TestParseHosts(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("entries = %+v", got)
 	}
-	if got[0].ID != "psu" || got[0].Path != "/dev/ttyUSB0" || got[0].Baud != 2400 || got[0].Source != "env" {
+	if got[0].ID != "psu" || got[0].Path != "/dev/ttyUSB0" || got[0].Baud != 2400 || got[0].Model != "" || got[0].Source != "env" {
 		t.Errorf("entry 0 = %+v", got[0])
 	}
 	if got[1].ID != "bench" || got[1].Path != "/dev/ttyUSB1" || got[1].Baud != 9600 {
@@ -111,6 +111,31 @@ func TestParseHosts(t *testing.T) {
 	// "@" without a numeric suffix is part of the path.
 	if got[2].ID != "x" || got[2].Path != "/dev/tty2@nope" || got[2].Baud != 2400 {
 		t.Errorf("entry 2 = %+v", got[2])
+	}
+
+	// Model can be attached with a bare model token after the entry or a
+	// colon suffix.
+	got, err = parseHosts("psu=/dev/ttyUSB0@2400,psp-603, aux=/dev/ttyUSB1:psp-405, def=/dev/ttyUSB2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("model entries = %+v", got)
+	}
+	if got[0].ID != "psu" || got[0].Path != "/dev/ttyUSB0" || got[0].Baud != 2400 || got[0].Model != "psp-603" {
+		t.Errorf("model entry 0 = %+v", got[0])
+	}
+	if got[1].ID != "aux" || got[1].Path != "/dev/ttyUSB1" || got[1].Baud != 2400 || got[1].Model != "psp-405" {
+		t.Errorf("model entry 1 = %+v", got[1])
+	}
+	if got[2].ID != "def" || got[2].Path != "/dev/ttyUSB2" || got[2].Model != "" {
+		t.Errorf("default entry = %+v", got[2])
+	}
+	if _, err := parseHosts("psu=/dev/ttyUSB0@2400,psp-999"); err == nil {
+		t.Error("unknown comma model accepted")
+	}
+	if _, err := parseHosts("psu=/dev/ttyUSB0@2400:psp-999"); err == nil || !strings.Contains(err.Error(), "unknown model") {
+		t.Errorf("unknown colon model err = %v", err)
 	}
 
 	// Malformed entries are reported instead of silently disappearing.
@@ -159,6 +184,10 @@ func TestParseOptions(t *testing.T) {
 	fake := defaultOptions(Entry{ID: FakeID, Source: "fake", Fake: true, Baud: 2400})
 	if _, err := parseOptions(fake, map[string]any{"path": "/dev/ttyUSB0"}); err == nil {
 		t.Error("fake entry accepted a serial path override")
+	}
+	modelBase := defaultOptions(Entry{ID: "psu", Path: "/dev/ttyUSB0", Baud: 2400, Model: "psp-603", Source: "env"})
+	if o4, err := parseOptions(modelBase, nil); err != nil || o4.model != "PSP-603" || o4.profile.MaxVoltageMV != 60000 {
+		t.Errorf("entry model not used by default: %+v %v", o4, err)
 	}
 	bad := []map[string]any{
 		{"model": "psp-999"}, {"model": 3.0}, {"baud": 0.0}, {"baud": 1.5}, {"timeout_ms": 0.0},
@@ -404,6 +433,52 @@ func TestModelLimitsAndResolutions(t *testing.T) {
 	}
 	if _, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 60020.0}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("psp-603 accepted 60020 mV: %v", err)
+	}
+}
+
+func TestEntryModelUsedForDirectInvokes(t *testing.T) {
+	prof, ok := protocol.ProfileFor("psp-603")
+	if !ok {
+		t.Fatal("missing psp-603 profile")
+	}
+	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Model: "psp-603", Source: "env"}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			f := newFakePSP()
+			f.profile = prof
+			f.voltageLimit = prof.MaxVoltageLimitV
+			f.currentMA = fakeMaxCurrentMA(prof)
+			f.powerW = f.clampPowerTarget(prof.MaxPowerW)
+			return f, nil
+		},
+	)
+	// Direct invokes (the CLI/MCP path) must take the model from the entry.
+	if _, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 60020.0}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("psp-603 entry accepted 60020 mV: %v", err)
+	}
+	if _, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 60000.0}); err != nil {
+		t.Errorf("psp-603 entry rejected 60 V: %v", err)
+	}
+	if _, err := invoke(t, p, "psu", "set_current_limit", map[string]any{"ma": 3510.0}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("psp-603 entry accepted 3.51 A: %v", err)
+	}
+	if _, err := invoke(t, p, "psu", "set_current_limit", map[string]any{"ma": 3500.0}); err != nil {
+		t.Errorf("psp-603 entry rejected 3.50 A: %v", err)
+	}
+}
+
+func TestEntryModelUnknownRefused(t *testing.T) {
+	entry := Entry{ID: "psu", Path: "/dev/psp", Baud: 2400, Model: "psp-999", Source: "env"}
+	p := NewWith(func() ([]Entry, error) { return []Entry{entry}, nil }, func(Entry, string, int) (Port, error) {
+		t.Fatal("unknown model opened a port")
+		return nil, nil
+	})
+	if _, err := p.ListDevices(context.Background()); err == nil || !strings.Contains(err.Error(), "unknown model") {
+		t.Errorf("ListDevices unknown model err = %v", err)
+	}
+	if err := p.OpenDevice(context.Background(), "psu", nil); err == nil || !strings.Contains(err.Error(), "unknown model") {
+		t.Errorf("OpenDevice unknown model err = %v", err)
 	}
 }
 
@@ -893,7 +968,7 @@ func TestMethodSchemasMatchContract(t *testing.T) {
 }
 
 func TestNewReadsEnvHostsAndFake(t *testing.T) {
-	t.Setenv(HostsEnv, "a=/dev/ttyUSB0,b=/dev/ttyUSB1@9600")
+	t.Setenv(HostsEnv, "a=/dev/ttyUSB0@2400,psp-603,b=/dev/ttyUSB1@9600:psp-405")
 	t.Setenv(FakeEnv, "1")
 	devs, err := New().ListDevices(context.Background())
 	if err != nil {
@@ -906,13 +981,13 @@ func TestNewReadsEnvHostsAndFake(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("devices = %+v", devs)
 	}
-	if got["a"] == nil || got["a"].GetProperties()["baud"] != "2400" || got["a"].GetTransport() != "serial" {
+	if got["a"] == nil || got["a"].GetProperties()["baud"] != "2400" || got["a"].GetProperties()["model"] != "psp-603" || got["a"].GetTransport() != "serial" {
 		t.Errorf("a = %+v", got["a"])
 	}
-	if got["b"] == nil || got["b"].GetProperties()["baud"] != "9600" {
+	if got["b"] == nil || got["b"].GetProperties()["baud"] != "9600" || got["b"].GetProperties()["model"] != "psp-405" {
 		t.Errorf("b = %+v", got["b"])
 	}
-	if got[FakeID] == nil || got[FakeID].GetProperties()["synthetic"] != "true" || got[FakeID].GetTransport() != "fake" {
+	if got[FakeID] == nil || got[FakeID].GetProperties()["synthetic"] != "true" || got[FakeID].GetProperties()["model"] != "psp-2010" || got[FakeID].GetTransport() != "fake" {
 		t.Errorf("fake = %+v", got[FakeID])
 	}
 }

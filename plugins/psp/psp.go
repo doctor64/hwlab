@@ -45,6 +45,7 @@ type Entry struct {
 	ID     string
 	Path   string
 	Baud   int
+	Model  string // canonical profile name ("psp-2010" default when empty)
 	Source string // "env" or "fake"
 	Fake   bool
 }
@@ -83,7 +84,7 @@ func New() *Plugin {
 			return nil, err
 		}
 		if v := os.Getenv(FakeEnv); v != "" && v != "0" {
-			es = append(es, Entry{ID: FakeID, Source: "fake", Fake: true, Baud: DefaultBaud})
+			es = append(es, Entry{ID: FakeID, Model: "psp-2010", Source: "fake", Fake: true, Baud: DefaultBaud})
 		}
 		return es, nil
 	}, defaultOpen)
@@ -125,12 +126,35 @@ func parseHosts(v string) ([]Entry, error) {
 		if kv == "" {
 			continue
 		}
+		if !strings.Contains(kv, "=") {
+			// Accept the entry form "name=port[@baud],model" by attaching a
+			// bare known model token to the preceding entry.
+			if model, ok := canonicalModel(kv); ok && len(out) > 0 && out[len(out)-1].Model == "" {
+				out[len(out)-1].Model = model
+				continue
+			}
+			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud][:model] or name=port[@baud],model)", kv))
+			continue
+		}
 		name, rest, ok := strings.Cut(kv, "=")
 		name = strings.TrimSpace(name)
 		rest = strings.TrimSpace(rest)
 		if !ok || name == "" || rest == "" {
-			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud])", kv))
+			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud][:model] or name=port[@baud],model)", kv))
 			continue
+		}
+		model := ""
+		if idx := strings.LastIndex(rest, ":"); idx > 0 {
+			suffix := rest[idx+1:]
+			if suffix != "" && !strings.ContainsAny(suffix, "/@") {
+				canonical, ok := canonicalModel(suffix)
+				if !ok {
+					skipped = append(skipped, fmt.Sprintf("%q (unknown model %q; want psp-2010, psp-405 or psp-603)", kv, suffix))
+					continue
+				}
+				model = canonical
+				rest = rest[:idx]
+			}
 		}
 		baud := DefaultBaud
 		path := rest
@@ -148,7 +172,7 @@ func parseHosts(v string) ([]Entry, error) {
 			skipped = append(skipped, fmt.Sprintf("%q (missing port)", kv))
 			continue
 		}
-		out = append(out, Entry{ID: name, Path: path, Baud: baud, Source: "env"})
+		out = append(out, Entry{ID: name, Path: path, Baud: baud, Model: model, Source: "env"})
 	}
 	var errs []string
 	if len(skipped) > 0 {
@@ -163,10 +187,24 @@ func parseHosts(v string) ([]Entry, error) {
 	return out, nil
 }
 
+func canonicalModel(s string) (string, bool) {
+	prof, ok := protocol.ProfileFor(s)
+	if !ok {
+		return "", false
+	}
+	return strings.ToLower(prof.ID), true
+}
+
 // validateEntries refuses two configured supplies that name the same port:
 // selecting one must not be able to drive the other.
 func validateEntries(es []Entry) error {
 	for i := range es {
+		if es[i].Model != "" {
+			if _, ok := protocol.ProfileFor(es[i].Model); !ok {
+				return fmt.Errorf("%s: entry %q has unknown model %q (want psp-2010, psp-405 or psp-603)",
+					HostsEnv, es[i].ID, es[i].Model)
+			}
+		}
 		if es[i].Path == "" {
 			continue
 		}
@@ -228,11 +266,16 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 	}
 	out := make([]*pluginv1.Device, 0, len(es))
 	for _, e := range es {
+		model := e.Model
+		if model == "" {
+			model = "psp-2010"
+		}
 		transport := "serial"
 		props := map[string]string{
 			"source": e.Source,
 			"path":   e.Path,
 			"baud":   strconv.Itoa(e.Baud),
+			"model":  model,
 		}
 		name := "GW Instek PSP power supply"
 		if e.Fake {
@@ -262,7 +305,7 @@ func (p *Plugin) find(id string) (Entry, error) {
 		}
 	}
 	return Entry{}, status.Errorf(codes.NotFound,
-		"psp device %q is not configured: list it in %s as name=port[@baud] (e.g. psu=/dev/ttyUSB0) or enable %s", id, HostsEnv, FakeEnv)
+		"psp device %q is not configured: list it in %s as name=port[@baud][:model] (e.g. psu=/dev/ttyUSB0,psp-2010) or enable %s", id, HostsEnv, FakeEnv)
 }
 
 func defaultOptions(e Entry) options {
@@ -271,6 +314,11 @@ func defaultOptions(e Entry) options {
 		baud = DefaultBaud
 	}
 	prof := protocol.DefaultProfile()
+	if e.Model != "" {
+		if p, ok := protocol.ProfileFor(e.Model); ok {
+			prof = p
+		}
+	}
 	return options{
 		model:   prof.ID,
 		profile: prof,
