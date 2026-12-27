@@ -147,7 +147,9 @@ of the configured entry so CLI/MCP calls use its limits directly. Device config
 also accepts `baud`, `model` (`psp-2010`/`psp-405`/`psp-603`; overrides the
 entry model), `timeout_ms`, `port`/`path`, `off_on_close`: `dtr` and
 `off_on_close` are dangerous config keys requiring confirmation even for a
-status-only experiment. With `off_on_close: true` close sends `KOD`,
+status-only experiment; a bare open with the default asserted DTR and
+`off_on_close:false` needs no config confirmation. With `off_on_close: true`
+close sends `KOD`,
 verifies the output is off, and returns `MAY STILL BE ON` if it cannot
 confirm; malformed `HWLAB_PSP_HOSTS` entries are reported as an error listing
 the skipped entries, duplicate configured ports are refused, and config

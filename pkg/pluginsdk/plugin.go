@@ -59,6 +59,11 @@ type Plugin interface {
 	Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*pluginv1.InvokeResponse, error)
 }
 
+// ResultUnknown is the error-text marker a plugin returns when a command may
+// have reached the device but its result was not confirmed. The core maps a
+// dangerous call carrying it to UNKNOWN_OUTCOME instead of a retryable error.
+const ResultUnknown = "SENT_RESULT_UNKNOWN"
+
 // ConfigPreparer is implemented by plugins whose configuration can be
 // dangerous through its values, defaults or aliases and not only through the
 // presence of a key: a power supply whose "mode: source" energizes the target.

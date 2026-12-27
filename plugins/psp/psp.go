@@ -351,8 +351,10 @@ func (p *Plugin) Info() *pluginv1.PluginInfo {
 }
 
 // PrepareConfig implements pluginsdk.ConfigPreparer. It validates the
-// configuration without opening the device and names the hardware effects of
-// the effective DTR level and close policy.
+// configuration without opening the device and names actual hardware effects:
+// deasserting DTR on a real serial port and enabling close-time output-off.
+// Default asserted DTR is required for communication and adds no extra danger;
+// an explicit dtr key is still declared dangerous.
 func (p *Plugin) PrepareConfig(_ context.Context, id string, cfg map[string]any, _ pluginv1.ConfigUse) (*pluginsdk.PreparedConfig, error) {
 	e, err := p.find(id)
 	if err != nil {
@@ -363,11 +365,7 @@ func (p *Plugin) PrepareConfig(_ context.Context, id string, cfg map[string]any,
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	out := &pluginsdk.PreparedConfig{Config: effectiveConfig(o)}
-	if o.dtr {
-		out.Dangers = append(out.Dangers, &pluginv1.ConfigDanger{
-			Key: "dtr", Description: "asserts DTR (pin 4 / +12 V, needed for readback)",
-		})
-	} else {
+	if !e.Fake && o.path != "" && !isPtyPath(o.path) && !o.dtr {
 		out.Dangers = append(out.Dangers, &pluginv1.ConfigDanger{
 			Key: "dtr", Description: "deasserts DTR (pin 4 / +12 V off; the supply will not answer)",
 		})

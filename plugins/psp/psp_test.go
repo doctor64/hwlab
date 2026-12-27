@@ -320,9 +320,26 @@ func TestPrepareConfig(t *testing.T) {
 		defaults.Config["dtr"] != true || defaults.Config["off_on_close"] != false {
 		t.Errorf("default effective config = %#v", defaults.Config)
 	}
-	if len(defaults.Dangers) != 1 || defaults.Dangers[0].GetKey() != "dtr" ||
-		!strings.Contains(defaults.Dangers[0].GetDescription(), "asserts DTR") {
-		t.Errorf("default dangers = %+v", defaults.Dangers)
+	if len(defaults.Dangers) != 0 {
+		t.Errorf("default dangers = %+v, want none", defaults.Dangers)
+	}
+	defaultAgain, err := p.PrepareConfig(ctx, "psu", defaults.Config, pluginv1.ConfigUse_CONFIG_USE_CONTROL)
+	if err != nil || !reflect.DeepEqual(defaultAgain.Config, defaults.Config) || len(defaultAgain.Dangers) != 0 {
+		t.Errorf("default reprepare = %+v, %v", defaultAgain, err)
+	}
+
+	// PTY and synthetic entries have no DTR ioctl/hardware, so deasserting
+	// DTR adds no danger description there (the declared key still applies if
+	// set explicitly).
+	ptyEntry := Entry{ID: "pty", Path: "/dev/pts/42", Baud: 2400, Source: "env"}
+	pp := NewWith(func() ([]Entry, error) { return []Entry{ptyEntry}, nil }, p.open)
+	if ptyPC, err := pp.PrepareConfig(ctx, "pty", map[string]any{"dtr": false}, pluginv1.ConfigUse_CONFIG_USE_CONTROL); err != nil || len(ptyPC.Dangers) != 0 {
+		t.Errorf("pty dtr:false dangers = %+v, %v; want none", ptyPC, err)
+	}
+	fakeEntry := Entry{ID: FakeID, Model: "psp-2010", Source: "fake", Fake: true, Baud: 2400}
+	pf := NewWith(func() ([]Entry, error) { return []Entry{fakeEntry}, nil }, p.open)
+	if fakePC, err := pf.PrepareConfig(ctx, FakeID, map[string]any{"dtr": false}, pluginv1.ConfigUse_CONFIG_USE_CONTROL); err != nil || len(fakePC.Dangers) != 0 {
+		t.Errorf("fake dtr:false dangers = %+v, %v; want none", fakePC, err)
 	}
 
 	for _, cfg := range []map[string]any{
@@ -2925,19 +2942,19 @@ func TestDeviceConvenienceHelpers(t *testing.T) {
 		}
 	})
 
-	st, err := d.setOutput(true)
+	st, err := d.setOutputCtx(context.Background(), true)
 	if err != nil {
-		t.Fatalf("setOutput(true): %v", err)
+		t.Fatalf("setOutputCtx(true): %v", err)
 	}
 	if !st.OutputOn {
-		t.Error("setOutput(true) status output_on = false")
+		t.Error("setOutputCtx(true) status output_on = false")
 	}
-	st, err = d.setOutput(false)
+	st, err = d.setOutputCtx(context.Background(), false)
 	if err != nil {
-		t.Fatalf("setOutput(false): %v", err)
+		t.Fatalf("setOutputCtx(false): %v", err)
 	}
 	if st.OutputOn {
-		t.Error("setOutput(false) status output_on = true")
+		t.Error("setOutputCtx(false) status output_on = true")
 	}
 }
 

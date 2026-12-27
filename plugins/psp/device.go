@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/faronov/hwlab/internal/serialio"
+	"github.com/faronov/hwlab/pkg/pluginsdk"
 	"github.com/faronov/hwlab/plugins/psp/protocol"
 	"github.com/faronov/hwlab/plugins/uart"
 )
@@ -50,10 +51,9 @@ const (
 	probeRetryDelay = 100 * time.Millisecond
 )
 
-// ResultUnknown is the error-text marker for a failure after at least part of
-// a mutating command was written: the device may have acted on it, so the
-// core classifies the call as UNKNOWN_OUTCOME instead of a retryable error.
-const ResultUnknown = "SENT_RESULT_UNKNOWN"
+// ResultUnknown is the shared error-text marker for a failure after at least
+// part of a mutating command was written.
+const ResultUnknown = pluginsdk.ResultUnknown
 
 var errResultUnknown = errors.New(ResultUnknown)
 
@@ -272,13 +272,9 @@ func (d *device) executeVerifiedCtx(ctx context.Context, command, target string,
 	return last, sentErr(sent, fmt.Errorf("setpoint status not updated (not confirmed) after %d commands (%s; last L reply %q)", setpointVerifyAttempts, target, last.Reply))
 }
 
-// setOutput sends KOE/KOD and verifies the output_on flag in the subsequent
+// setOutputCtx sends KOE/KOD and verifies the output_on flag in the subsequent
 // L reply, retrying within outputVerifyTimeout. KOD also waits the observed
 // output-off settle before the first status query.
-func (d *device) setOutput(on bool) (protocol.Status, error) {
-	return d.setOutputCtx(context.Background(), on)
-}
-
 func (d *device) setOutputCtx(ctx context.Context, on bool) (protocol.Status, error) {
 	if err := d.mu.lock(ctx); err != nil {
 		return protocol.Status{}, err
@@ -416,6 +412,9 @@ func (d *device) writeLockedCtx(ctx context.Context, command string) error {
 	}
 	if d.desynced {
 		if err := d.resyncLocked(ctx); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}

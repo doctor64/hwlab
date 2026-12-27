@@ -274,7 +274,8 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 
 // hwRawDevice opens the configured port directly (not through the plugin) so
 // deferred protocol commands and queries can be exercised without exposing
-// them as PowerSource methods. It closes with off_on_close set.
+// them as PowerSource methods. It closes with off_on_close set only when
+// HWLAB_PSP_TEST_OUTPUT=1, so read-only probes do not send KOD.
 func hwRawDevice(t *testing.T) (*device, protocol.Profile) {
 	t.Helper()
 	e := hwEntry(t)
@@ -591,8 +592,9 @@ func TestHardwarePSPDeferredCommands(t *testing.T) {
 }
 
 // TestHardwarePSPEEP sends EEP after configuring safe settings with the output
-// off. It changes the unit's saved startup settings, so it is opt-in. NVRAM
-// recall needs a power cycle of the supply and is not verified here.
+// off. It changes the unit's saved startup settings, so it requires
+// HWLAB_PSP_TEST_EEP=1 and HWLAB_PSP_TEST_OUTPUT=1. NVRAM recall needs a power
+// cycle of the supply and is not verified here.
 func TestHardwarePSPEEP(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_EEP") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_EEP=1 to save safe settings to internal memory")
@@ -864,7 +866,8 @@ func TestHardwarePSPBoundarySetpoints(t *testing.T) {
 }
 
 // TestHardwarePSPDTRDependency verifies that deasserting DTR suppresses
-// replies and reasserting it restores communication.
+// replies and reasserting it restores communication. It also requires
+// HWLAB_PSP_TEST_OUTPUT=1 to restore safe setpoints.
 func TestHardwarePSPDTRDependency(t *testing.T) {
 	hwRequireOutput(t, "change DTR and restore safe setpoints")
 	d, _ := hwRawDevice(t)
@@ -1118,8 +1121,8 @@ func waitInteractive(t *testing.T, what string, timeout, poll time.Duration, che
 // TestHardwarePSPEEPPowerCycleProbe is interactive: it saves state A with
 // EEP, changes live state to B, then asks the operator to power-cycle the
 // unit and observes whether startup recalls A or retains B. It always leaves
-// the unit with safe settings and output off. Opt-in:
-// HWLAB_PSP_TEST_POWER_CYCLE=1.
+// the unit with safe settings and output off. Requires
+// HWLAB_PSP_TEST_POWER_CYCLE=1 and HWLAB_PSP_TEST_OUTPUT=1.
 func TestHardwarePSPEEPPowerCycleProbe(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_POWER_CYCLE") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_POWER_CYCLE=1 to run the interactive power-cycle probe")
@@ -1309,7 +1312,8 @@ func hwSwitchResponseFormat(t *testing.T, d *device, urpsp, want string, timeout
 
 // TestHardwarePSPFormatSetNonA is interactive: after power-on it sends
 // URPSP2 within the 15 s window and verifies non-A responses (CR LF, V5.00).
-// Opt-in: HWLAB_PSP_TEST_FORMAT_SWITCH=1. Pair with FormatRestoreA.
+// Requires HWLAB_PSP_TEST_FORMAT_SWITCH=1 and HWLAB_PSP_TEST_OUTPUT=1.
+// Pair with FormatRestoreA.
 func TestHardwarePSPFormatSetNonA(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")
@@ -1335,8 +1339,8 @@ func TestHardwarePSPFormatSetNonA(t *testing.T) {
 }
 
 // TestHardwarePSPFormatRestoreA is interactive: after power-on it sends
-// URPSP1 within 15 s and verifies A responses (CR CR LF, V05.00). Opt-in:
-// HWLAB_PSP_TEST_FORMAT_SWITCH=1.
+// URPSP1 within 15 s and verifies A responses (CR CR LF, V05.00). Requires
+// HWLAB_PSP_TEST_FORMAT_SWITCH=1 and HWLAB_PSP_TEST_OUTPUT=1.
 func TestHardwarePSPFormatRestoreA(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")

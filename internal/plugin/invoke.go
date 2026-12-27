@@ -13,6 +13,7 @@ import (
 	"github.com/faronov/hwlab/internal/apperr"
 	"github.com/faronov/hwlab/internal/usb"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
+	"github.com/faronov/hwlab/pkg/pluginsdk"
 )
 
 // ErrLost is returned when the connection to a plugin broke although its
@@ -73,5 +74,5 @@ func deviceGone(err error) bool {
 // resultUnknown matches the marker serial protocols use when a command may
 // have reached the device but no confirmation arrived.
 func resultUnknown(err error) bool {
-	return strings.Contains(err.Error(), "SENT_RESULT_UNKNOWN")
+	return strings.Contains(err.Error(), pluginsdk.ResultUnknown)
 }

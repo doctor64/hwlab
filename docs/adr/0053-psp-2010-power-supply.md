@@ -51,9 +51,12 @@ output does not switch. No open/capture config applies a setpoint, but `dtr`
 and `off_on_close` change hardware and are declared `DangerousConfigKeys`.
 `PrepareConfig` validates the config without opening the port and returns the
 effective config (`model`, `baud`, `timeout_ms`, `dtr`, `off_on_close`, and
-`port` for a serial entry) plus danger descriptions for the effective DTR
-level and close policy, so even an experiment with only `status` needs
-confirmation when its config drives those settings. The protocol package
+`port` for a serial entry), adding danger descriptions when the effective
+config deasserts DTR on a real serial port or enables `off_on_close`. Asserted
+DTR is the default needed for communication and adds no extra danger, so a
+bare open with defaults needs no confirmation; explicit `dtr` or
+`off_on_close` keys remain declared dangerous and require confirmation even
+for a status-only experiment. The protocol package
 encodes/parses `EEP`, offsets, step-mode and increment/max commands, and they
 were verified on hardware, but they are not exposed as plugin methods yet.
 
