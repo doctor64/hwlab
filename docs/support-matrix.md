@@ -642,18 +642,19 @@ Code, fixtures and passing tests are not hardware validation.
 
   | Capability | Status | Evidence |
   |---|---|---|
-  | PowerSource.status (L query: readback, limits, flags, raw reply) | REAL_HW_VERIFIED | real PSP-2010: L/V/I/U/P/F replies in A format (CR CR LF) and after URPSP2 in non-A (CR LF); leading-zero V05.00 appears in both; relay bit f1 0=off 1=on in both L and F verified by KOE/KOD |
-  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | REAL_HW_VERIFIED | real PSP-2010: SV/SU/SI/SP accepted and echoed in L; setpoint commands verified with bounded status polling/retries and explicit stale-status errors; SU and SI adjust P, SP adjusts I observed across coupling matrix; SI 1.105 rounded to I1.11; raw SI 10.00 and SIM returned I9.99 (profile ceiling 9990 mA enforces this); SI 0.005 -> I0.01/P0; SIM/SPM/SP 200 observed 199 W; PSP-603 20 mV SV step remains hardware-unverified |
-  | PowerSource.set_output (KOE/KOD) | REAL_HW_VERIFIED | real PSP-2010: KOE visible on immediate status query; KOD flag off after 500 ms settle; residual current readback (~0.01 A) after first KOD makes KOE ignored until a second KOD clears it; set_output verifies state with retries and clears residual current; off_on_close verifies/clears output before closing and reports MAY STILL BE ON if unconfirmed; hardware close/reopen showed A0.000; KO toggled with 900 ms spacing |
+  | PowerSource.status (L query: readback, limits, flags, raw reply) | REAL_HW_VERIFIED | real PSP-2010 observed: L/V/I/U/P/F replies in A format (CR CR LF) and after URPSP2 in non-A (CR LF); leading-zero V05.00 appears in both; relay bit f1 0=off 1=on in both L and F when KOE/KOD was sent |
+  | PowerSource.set_voltage / set_voltage_limit / set_current_limit / set_power_limit | REAL_HW_VERIFIED | real PSP-2010 observed: SV/SU/SI/SP accepted and echoed in L; SU and SI adjust P, SP adjusts I across the coupling matrix; SI 1.105 rounded to I1.11; raw SI 10.00 and SIM returned I9.99; SI 0.005 -> I0.01/P0; SIM/SPM/SP 200 observed 199 W; PSP-603 20 mV SV step remains hardware-unverified |
+  | PowerSource.set_output (KOE/KOD) | REAL_HW_VERIFIED | real PSP-2010 observed: KOE visible on immediate status query; KOD flag off after ~0.3-0.5 s; residual current readback (~0.01 A) after first KOD makes KOE ignored until a second KOD clears it; KOD cleared active offset Q bits; KO toggled with 900 ms spacing; close/reopen status reported A0.000 |
 
 - verified:
-  - protocol golden tests, fake-device plugin tests, pty plugin/control-experiment tests through the core and invoke-event replay
+  - recorded hardware run on 2026-12-25 used the plugin revision from the P0/P1/P2 probe suite, before the later review-hardening changes; these are the instrument observations from that run (docs/notes/psp-2010-results.md)
   - one real PSP-2010 through a Prolific USB-RS232 adapter on /dev/ttyUSB0: status and safe cycle (5 V / 5 V limit / 100 mA / 1 W) passed, coupling and status formats logged (docs/notes/psp-2010-results.md)
-  - full hardware suite passed 2026-12-25: TestHardwarePSPStatusOnly, SafeCycle, DeferredCommands and EEP (33.2 s), output left off and safe settings restored
+  - recorded full hardware suite passed 2026-12-25: TestHardwarePSPStatusOnly, SafeCycle, DeferredCommands and EEP (33.2 s), output left off and safe settings restored
   - real PSP-2010 deferred-command probes: SUM/SIM/SPM (U20, I9.99/P199, P199/I9.95), SB±/SD± offsets and B/D/Q (D unpadded, Q 7 digits), KF/KN flags, SV±/SU±/SI±/SP± coarse and fine (10 mV/10 mA) increments, KO toggle with spacing, EEP command accepted (two power cycles retained post-EEP live settings; recall not demonstrated)
   - real PSP-2010 P2 probes: L latency 279-293 ms; coupling matrix and boundary setpoints (U20/SV20, SI0.005->I0.01/P0, SIM/SPM/SP200/SI10); DTR deassert silences and reassert recovers; remote offsets step with Q disabled; URPSP2 non-A CR LF and URPSP1 A restored (leading zero in both); 9600 no reply while 2400 works; interactive EEP power-cycle retained live state; interactive unplug/replug failed Unavailable then reopened
-  - real PSP-2010 set_output verification: detects residual current ~0.01 A after KOD, issues second KOD to clear, verifies KOE/KOD state with retries; setter results include requested/effective maps
   - real PSP-2010 manual front-panel offset test: +% at 110% gave Q1100000 and V05.55; -% at 90% gave Q1000000 and V04.55 (each 0.05 V above simple 5.00 V x percentage); KOD cleared active offset bits while values persisted; offsets restored to B100/D50 and safe settings
+  - follow-up hardware probe on 2026-12-26 of set_voltage readback confirmation: with U5, 6 V was refused as not confirmed; off-state 3.3 V readback matched; live 2.0 V and 3.3 V changes while output was on matched; output off and safe settings restored
+  - updated-plugin hardware rerun on 2026-12-27: rebuilt plugin passed the non-interactive suite (StatusOnly, SafeCycle, DeferredCommands, EEP, LatencyDistribution, LimitCouplingMatrix, BoundarySetpoints, DTRDependency, OffsetRemote, ResponseFormat, 9600Baud; 93.2 s), covering current readback-verified setters, DTR-at-open (asserted), off_on_close, safe-cycle pre-KOE checks and status paths; interactive probes were skipped
 - unverified:
   - PSP-405/603 on hardware (out of scope for this run; PSP-603 20 mV SV step vs 10 mV wire format unverified)
   - 9600 baud operation (probe got no reply at 9600 8N1; 2400 works)
@@ -661,17 +662,20 @@ Code, fixtures and passing tests are not hardware validation.
   - external-meter verification of physical output voltage/current, output-off removal, and the 0.05 V offset scaling/readback bias seen at +110%/-90%
   - exact SIM/SPM/SP 200/SI 10.00 rated maxima (observed 9.95-9.99 A, 199-200 W; status is authoritative) and full 10 A operation
   - readback accuracy against a reference meter
+  - the interactive EEP power-cycle, unplug/replug and format-switch probes were not rerun with the updated plugin
+  - failure-path and configuration hardening paths were not induced on the real PSP: SENT_RESULT_UNKNOWN/UNKNOWN_OUTCOME mapping, KOE-failure KOD rollback, successful late-reply resynchronisation, entry-level model/port validation, PrepareConfig/dtr/off_on_close confirmation through the core, context-aware lock cancellation, second-open refusal and persistent fake state (unit/fake/pty tests only)
 - known gaps:
   - control-only MVP: no readback capture stream or timeline measurements (status is a one-shot snapshot)
   - no offset, step-mode, increment, max-limit, KO or EEP methods exposed yet (codec verified on hardware)
   - 2400 baud: each L exchange takes 279-293 ms measured
-  - KOD off transition takes ~0.3-0.5 s and can leave ~0.01 A current readback; KOE is ignored until a second KOD clears residual current; set_output and off_on_close verify state with retries, close reports MAY STILL BE ON if unconfirmed
+  - KOD off transition takes ~0.3-0.5 s and can leave ~0.01 A current readback; KOE is ignored until a second KOD clears residual current
   - KF/KN fine-step flag visible after ~700 ms; KO needs ~900 ms spacing; rapid remote commands can be dropped (one offset step lost at 150-300 ms spacing)
   - V reports the voltage value/clamped setpoint even while output is off
   - A and non-A replies both keep the leading-zero V05.00; manual leading-zero format indicator is unreliable
   - offset +%/-% readbacks were 0.05 V above simple scaled values (5.55 vs 5.50, 4.55 vs 4.50); KOD clears active Q bits but offset values persist
   - EEP command accepted but no observable recall on either of two power cycles; live settings persisted
   - remote mode persists after close and is only cleared with the front-panel REM key
+  - protocol golden tests, fake-device/plugin tests, pty control experiments and replay cover the current plugin code and later hardening; they are software-only evidence, not hardware validation
 
 ### saleae — Saleae Logic (via Logic 2 Automation)
 

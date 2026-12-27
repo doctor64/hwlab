@@ -1,11 +1,37 @@
-# GW Instek PSP-2010 hardware results — 2026-12-25
+# GW Instek PSP-2010 hardware results — 2026-12-25 to 2026-12-27
 
 One PSP unit was exercised over a Prolific USB-RS232 adapter on `/dev/ttyUSB0`
 (DTR asserted at 2400 8N1). The protocol has no model/ID query, so the model is
 the bench PSP-2010 identified by the operator; serial numbers and host/kernel
 details are not recorded here.
 
-Commands run:
+## Updated-plugin rerun (2026-12-27)
+
+After the review-hardening changes, `bin/hwlab-plugin-psp` was rebuilt from the
+updated sources and the non-interactive hardware suite was rerun:
+
+```sh
+go build -o bin/hwlab-plugin-psp ./plugins/psp/cmd/hwlab-plugin-psp
+
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 \
+HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_EEP=1 \
+  go test -tags=hardware ./plugins/psp -run Hardware -v -count=1
+```
+
+All non-interactive tests passed in 93.2 s: `TestHardwarePSPStatusOnly`,
+`TestHardwarePSPSafeCycle`, `TestHardwarePSPDeferredCommands`,
+`TestHardwarePSPEEP`, `TestHardwarePSPLatencyDistribution`,
+`TestHardwarePSPLimitCouplingMatrix`, `TestHardwarePSPBoundarySetpoints`,
+`TestHardwarePSPDTRDependency`, `TestHardwarePSPOffsetRemote`,
+`TestHardwarePSPResponseFormat` and `TestHardwarePSP9600Baud` (no reply at
+9600; 2400 recovery passed), plus the in-process fake fidelity test. The
+interactive EEP power-cycle, unplug/replug and format-switch probes were
+skipped because their env vars were not set. Final status was output off,
+`V05.00/U05/I0.10/P001` in A format and remote mode; offsets were left at their
+initial `B110/D50` values (`Q` disabled). The safe cycle passed its new pre-KOE
+voltage/limit checks, and all tests restored safe settings.
+
+## Recorded suite (2026-12-25)
 
 ```sh
 HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 \
@@ -14,13 +40,13 @@ HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 \
 HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 HWLAB_PSP_TEST_OUTPUT=1 \
   go test -tags=hardware ./plugins/psp -run TestHardwarePSPSafeCycle -v
 
-# Full hardware suite (all four tests; output control and EEP opt-in):
+# Recorded full hardware suite (four tests at that time; output/EEP opt-in):
 HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 \
 HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_EEP=1 \
   go test -tags=hardware ./plugins/psp -run Hardware -v -count=1
 ```
 
-All four hardware tests pass (`TestHardwarePSPStatusOnly` 1.67 s,
+All four recorded hardware tests passed (`TestHardwarePSPStatusOnly` 1.67 s,
 `TestHardwarePSPSafeCycle` 8.08 s, `TestHardwarePSPDeferredCommands` 19.47 s,
 `TestHardwarePSPEEP` 3.95 s; `ok ... 33.166s`). The unit was left with output
 off in remote mode and restored to the safe settings 5 V, 5 V voltage limit,
@@ -210,6 +236,11 @@ HWLAB_PSP_TEST_EEP=1 \
   an in-flight plugin call failed with `Unavailable` (`read reply: Port has
   been closed`); after re-plug the plugin reopened and returned status
   (`V05.00/U05/I0.10/P001`, output off).
+- **Follow-up `set_voltage` readback probe** (2026-12-26, after the recorded
+  suite): with `U05`, requesting 6.0 V was refused with `not confirmed` and
+  the state stayed `V05.00`; off-state 3.3 V read `V03.30`; with output on,
+  setting 2.0 V then 3.3 V read `V02.00` then `V03.30` with `F100010`; output
+  was switched off and the unit restored to safe settings/off.
 
 ## Not verified
 
@@ -226,3 +257,13 @@ HWLAB_PSP_TEST_EEP=1 \
 - Readback capture (deferred; control-only MVP) and measurement accuracy.
 - `EEP` recall semantics: two power cycles retained post-`EEP` live settings;
   whether NVRAM writes/readback are implemented on this firmware is unresolved.
+- The recorded 2026-12-25 hardware suite predates the later review-hardening
+  changes. The 2026-12-27 updated-plugin rerun exercised the current
+  readback-verified setters, DTR-at-open (asserted), `off_on_close`,
+  safe-cycle pre-KOE checks and status paths; failure-path hardening
+  (`SENT_RESULT_UNKNOWN`/`UNKNOWN_OUTCOME`, KOE rollback, successful
+  late-reply resync), entry model/port validation, PrepareConfig/config
+  confirmation through the core, canceled lock waits, second-open refusal,
+  persistent fake state, and the interactive probes were not rerun on hardware
+  with the updated plugin (the follow-up 2026-12-26 `set_voltage` probe above
+  covers that readback logic).

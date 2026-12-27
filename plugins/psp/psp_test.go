@@ -1190,7 +1190,7 @@ func TestCloseDeviceError(t *testing.T) {
 	}
 }
 
-func TestOpenReplacesExistingDevice(t *testing.T) {
+func TestOpenRefusesExistingDevice(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	mk := func() *scriptedPort {
 		return &scriptedPort{reply: func(cmd string) string {
@@ -1215,23 +1215,36 @@ func TestOpenReplacesExistingDevice(t *testing.T) {
 	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
-		t.Fatal(err)
+	err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "already open") {
+		t.Fatalf("second open err = %v, want FailedPrecondition already open", err)
+	}
+	if next != 1 {
+		t.Errorf("opener calls = %d, want 1 (second open must not open another port)", next)
 	}
 	ports[0].mu.Lock()
 	closed0, closeCalls0 := ports[0].closed, ports[0].closeCount
 	ports[0].mu.Unlock()
-	if !closed0 || closeCalls0 != 1 {
-		t.Errorf("old device closed=%v calls=%d", closed0, closeCalls0)
+	if closed0 || closeCalls0 != 0 {
+		t.Errorf("existing device closed=%v calls=%d, want still open", closed0, closeCalls0)
 	}
 	if _, err := invoke(t, p, "psu", "status", nil); err != nil {
-		t.Fatalf("status on replacement: %v", err)
+		t.Fatalf("status on existing device: %v", err)
 	}
-	ports[1].mu.Lock()
-	writes1 := append([]string(nil), ports[1].writes...)
-	ports[1].mu.Unlock()
-	if len(writes1) < 2 || writes1[len(writes1)-1] != "L" {
-		t.Errorf("new port writes = %v", writes1)
+	ports[0].mu.Lock()
+	writes0 := append([]string(nil), ports[0].writes...)
+	ports[0].mu.Unlock()
+	if len(writes0) < 2 || writes0[len(writes0)-1] != "L" {
+		t.Errorf("existing port writes = %v", writes0)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatalf("open after close: %v", err)
+	}
+	if next != 2 {
+		t.Errorf("opener calls after reopen = %d, want 2", next)
 	}
 	if err := p.CloseDevice(ctx, "psu"); err != nil {
 		t.Fatal(err)
@@ -2453,7 +2466,7 @@ func TestConcurrentTransientInvokesSerialize(t *testing.T) {
 	}
 }
 
-func TestOpenReplacementClosesOldBeforeReturning(t *testing.T) {
+func TestSecondOpenDoesNotCloseOpenDevice(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	var ports []*scriptedPort
 	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
@@ -2474,28 +2487,52 @@ func TestOpenReplacementClosesOldBeforeReturning(t *testing.T) {
 	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0, "off_on_close": true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
-		t.Fatal(err)
+	err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("second open err = %v, want FailedPrecondition", err)
 	}
-	if len(ports) != 2 {
-		t.Fatalf("ports opened = %d, want 2", len(ports))
+	if len(ports) != 1 {
+		t.Fatalf("ports opened = %d, want 1", len(ports))
 	}
-	old, newPort := ports[0], ports[1]
+	old := ports[0]
 	old.mu.Lock()
 	oldClosed := old.closed
 	oldWrites := append([]string(nil), old.writes...)
 	old.mu.Unlock()
+	if oldClosed {
+		t.Error("second open closed the first device")
+	}
+	if strings.Join(oldWrites, "|") != "L" {
+		t.Errorf("old device writes = %v, want only probe L (no replacement close/KOD)", oldWrites)
+	}
+	if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+		t.Fatalf("status on original device: %v", err)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatal(err)
+	}
+	old.mu.Lock()
+	oldClosed = old.closed
+	oldWrites = append([]string(nil), old.writes...)
+	old.mu.Unlock()
 	if !oldClosed {
-		t.Error("old device was not closed before replacement OpenDevice returned")
+		t.Error("device was not closed by CloseDevice")
 	}
 	if len(oldWrites) < 2 || oldWrites[len(oldWrites)-2] != "KOD" {
-		t.Errorf("old device writes = %v, want off_on_close KOD before close", oldWrites)
+		t.Errorf("writes = %v, want off_on_close KOD on CloseDevice", oldWrites)
 	}
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatalf("reopen after close: %v", err)
+	}
+	if len(ports) != 2 {
+		t.Fatalf("ports opened after close = %d, want 2", len(ports))
+	}
+	newPort := ports[1]
 	newPort.mu.Lock()
 	newWrites := append([]string(nil), newPort.writes...)
 	newPort.mu.Unlock()
 	if strings.Join(newWrites, "|") != "L" {
-		t.Errorf("new device writes = %v, want only probe L (old KOD must happen before use)", newWrites)
+		t.Errorf("new device writes = %v, want only probe L", newWrites)
 	}
 	if err := p.CloseDevice(ctx, "psu"); err != nil {
 		t.Fatal(err)
@@ -2888,23 +2925,7 @@ func TestDeviceConvenienceHelpers(t *testing.T) {
 		}
 	})
 
-	st, err := d.execute(protocol.SetVoltage(5000))
-	if err != nil {
-		t.Fatalf("execute: %v", err)
-	}
-	if st.VoltageV != 5.0 || st.VoltageLimitV != 20 {
-		t.Errorf("after set voltage: voltage=%.2f limit=%d, want 5.00/20", st.VoltageV, st.VoltageLimitV)
-	}
-
-	st, err = d.executeCtx(context.Background(), protocol.SetCurrentLimit(250))
-	if err != nil {
-		t.Fatalf("executeCtx: %v", err)
-	}
-	if st.CurrentLimitA != 0.25 {
-		t.Errorf("after set current limit: current limit=%.2f, want 0.25", st.CurrentLimitA)
-	}
-
-	st, err = d.setOutput(true)
+	st, err := d.setOutput(true)
 	if err != nil {
 		t.Fatalf("setOutput(true): %v", err)
 	}
@@ -2918,6 +2939,24 @@ func TestDeviceConvenienceHelpers(t *testing.T) {
 	if st.OutputOn {
 		t.Error("setOutput(false) status output_on = true")
 	}
+}
+
+func TestFakePersistsAcrossCalls(t *testing.T) {
+	t.Setenv(HostsEnv, "")
+	t.Setenv(FakeEnv, "1")
+	p := New()
+	res := mustInvoke(t, p, FakeID, "status", nil)
+	if res["output_on"] != false || res["voltage_v"] != 0.0 {
+		t.Fatalf("initial fake status = %#v", res)
+	}
+	mustInvoke(t, p, FakeID, "set_voltage", map[string]any{"mv": 3300.0})
+	mustInvoke(t, p, FakeID, "set_current_limit", map[string]any{"ma": 250.0})
+	mustInvoke(t, p, FakeID, "set_output", map[string]any{"on": true})
+	res = mustInvoke(t, p, FakeID, "status", nil)
+	if res["output_on"] != true || res["voltage_v"] != 3.3 || res["current_limit_a"] != 0.25 {
+		t.Errorf("fake status after transient calls = %#v", res)
+	}
+	mustInvoke(t, p, FakeID, "set_output", map[string]any{"on": false})
 }
 
 func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {

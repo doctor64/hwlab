@@ -115,6 +115,7 @@ type options struct {
 
 // New returns the plugin for the supplies configured in the environment.
 func New() *Plugin {
+	fakes := newFakeRegistry()
 	return NewWith(func() ([]Entry, error) {
 		es, err := parseHosts(os.Getenv(HostsEnv))
 		if err != nil {
@@ -124,7 +125,45 @@ func New() *Plugin {
 			es = append(es, Entry{ID: FakeID, Model: "psp-2010", Source: "fake", Fake: true, Baud: DefaultBaud})
 		}
 		return es, nil
-	}, defaultOpen)
+	}, func(e Entry, path string, baud int) (Port, error) {
+		if e.Fake {
+			return fakes.open(e)
+		}
+		return defaultOpen(e, path, baud)
+	})
+}
+
+// fakeRegistry keeps one synthetic PSP per fake entry across transient opens
+// and closes, so settings survive between calls in one plugin process.
+type fakeRegistry struct {
+	mu   sync.Mutex
+	devs map[string]*fakePSP
+}
+
+func newFakeRegistry() *fakeRegistry {
+	return &fakeRegistry{devs: map[string]*fakePSP{}}
+}
+
+func (r *fakeRegistry) open(e Entry) (Port, error) {
+	r.mu.Lock()
+	f := r.devs[e.ID]
+	if f == nil {
+		f = newFakePSP()
+		r.devs[e.ID] = f
+	}
+	r.mu.Unlock()
+	f.mu.Lock()
+	f.closed = false
+	f.buf = nil
+	f.tx = nil
+	if e.openDTR != nil {
+		f.dtr = *e.openDTR
+	}
+	f.mu.Unlock()
+	if e.openDTR != nil {
+		return &dtrSetAtOpenPort{Port: f}, nil
+	}
+	return f, nil
 }
 
 // NewWith injects enumeration and port opening (tests).
@@ -525,6 +564,9 @@ func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) 
 		return status.FromContextError(err).Err()
 	}
 	defer l.Unlock()
+	if p.device(id) != nil {
+		return status.Errorf(codes.FailedPrecondition, "psp device %q is already open; close it first", id)
+	}
 	e, err := p.find(id)
 	if err != nil {
 		return err
@@ -538,14 +580,8 @@ func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) 
 		return pluginError(err)
 	}
 	p.mu.Lock()
-	old := p.devs[id]
 	p.devs[id] = d
 	p.mu.Unlock()
-	if old != nil {
-		// Still holding the per-id lock: close/off_on_close runs before any
-		// later Invoke/Close/Open on the new device can start.
-		_ = old.close()
-	}
 	return nil
 }
 

@@ -229,31 +229,6 @@ func (d *device) statusCtx(ctx context.Context) (protocol.Status, error) {
 	return d.statusLockedCtx(ctx)
 }
 
-// execute optionally sends a mutating command and then reads L. The device
-// acknowledges no set command, so the follow-up L is the only confirmation.
-func (d *device) execute(command string) (protocol.Status, error) {
-	return d.executeCtx(context.Background(), command)
-}
-
-func (d *device) executeCtx(ctx context.Context, command string) (protocol.Status, error) {
-	if err := d.mu.lock(ctx); err != nil {
-		return protocol.Status{}, err
-	}
-	defer d.mu.Unlock()
-	sent := false
-	if command != "" {
-		if err := d.writeLockedCtx(ctx, command); err != nil {
-			return protocol.Status{}, sentErr(sent, err)
-		}
-		sent = true
-	}
-	st, err := d.statusLockedCtx(ctx)
-	if err != nil {
-		return protocol.Status{}, sentErr(sent, err)
-	}
-	return st, nil
-}
-
 // executeVerifiedCtx sends an idempotent setpoint command and verifies the
 // expected field in L with bounded retries. If the device keeps reporting a
 // stale value (dropped/delayed command), it returns an error instead of the

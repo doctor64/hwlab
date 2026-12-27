@@ -111,7 +111,8 @@ sending `L` to an unknown serial device can disturb it.
   readback of the clamped setpoint while off, SU/SI/SP coupling, SI/SP
   rounding/clamping including 9.99 A/199 W limits, SIM truncation, coarse/fine
   increments, unpadded B/D, Q0000000, remote offset steps and CR/LF variants)
-  but still has no analogue load or discharge model.
+  but still has no analogue load or discharge model. Its state persists
+  between transient open/close calls in one plugin process.
 - Port I/O uses `plugins/uart`'s pure-Go `OpenPort` (no cgo).
 
 The PSP uses a custom RS-232 pinout (GTL-232A cable): pin 4 carries +12 V and
@@ -187,9 +188,8 @@ strictly parseable `L` reply.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port
-  twice. Replacing an open device swaps the handle and closes the old device
-  (including its `off_on_close` KOD/verification) before the new `OpenDevice`
-  returns; later invokes cannot race the old handle's cleanup.
+  twice. A second `OpenDevice` while the device is already open is refused
+  (`FailedPrecondition`); it does not replace or close the existing handle.
 - Any remote command puts the supply in remote mode and locks the front panel.
   Remote mode persists after the port closes and is only released by the
   front-panel `REM` key; the plugin cannot clear it and documents this.
@@ -235,7 +235,7 @@ test, a pty end-to-end control experiment through the core (including replay
 of recorded `invoke` events) and hardware-tagged tests exist.
 
 On 2026-12-25 one real PSP-2010 was exercised through a Prolific USB-RS232
-adapter: the full hardware suite
+adapter: the recorded hardware suite
 
     HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0 HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_EEP=1 \
       go test -tags=hardware ./plugins/psp -run Hardware -v -count=1
@@ -269,11 +269,24 @@ delay, `off_on_close`, coupling, A-format `CR CR LF`/leading-zero replies,
   call failed with `Unavailable`, reopen succeeded after replug
 
 Results: `docs/notes/psp-2010-results.md`. `internal/status` records `complete`
-implementation with `real-hardware-partial` validation; PSP-405/603, 9600 baud,
-EEP recall/persistence semantics, external-meter verification of output/offset
-voltage, and readback capture remain unverified. The unit was left with output
-off, restored to 5 V / 5 V limit / 100 mA / 1 W, offsets disabled
-(`B100/D50/Q0000000`), in A format and remote mode.
+implementation with `real-hardware-partial` validation. The 2026-12-25 recorded
+hardware suite predates the later review-hardening changes. On 2026-12-27 the
+rebuilt plugin was rerun through the non-interactive hardware suite
+(`StatusOnly`, `SafeCycle`, `DeferredCommands`, `EEP`,
+`LatencyDistribution`, `LimitCouplingMatrix`, `BoundarySetpoints`,
+`DTRDependency`, `OffsetRemote`, `ResponseFormat`, `9600Baud`; 93.2 s) and all
+passed, covering the current readback-verified setters, DTR-at-open
+(asserted), `off_on_close`, safe-cycle pre-KOE checks and status paths. The
+interactive EEP power-cycle, unplug/replug and format-switch probes remain from
+the earlier revision; failure-path hardening (`SENT_RESULT_UNKNOWN` /
+`UNKNOWN_OUTCOME`, KOE rollback, successful late-reply resync), entry
+model/port validation, PrepareConfig confirmation through the core, canceled
+lock waits, second-open refusal and persistent fake state are unit/fake/pty
+tested only. PSP-405/603, 9600 baud, EEP recall/persistence semantics,
+external-meter verification of output/offset voltage, and readback capture
+remain unverified. The unit was left with output off, restored to 5 V / 5 V
+limit / 100 mA / 1 W, offsets at the pre-run `B110/D50` (`Q` disabled), in A
+format and remote mode.
 
 ## Deferred and consequences
 
