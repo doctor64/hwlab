@@ -30,8 +30,13 @@ import (
 //	HWLAB_PSP_DEVICE       device id when several are configured (default the only one)
 //	HWLAB_PSP_MODEL        psp-2010 (default), psp-405 or psp-603
 //	HWLAB_PSP_BAUD         override the 2400 default (e.g. 9600)
-//	HWLAB_PSP_TEST_OUTPUT=1  allow TestHardwarePSPSafeCycle to change setpoints
-//	                         and switch the output on/off
+//	HWLAB_PSP_TEST_OUTPUT=1  allow tests that change setpoints, output, DTR,
+//	                         saved settings or the response format; tests that
+//	                         write skip without it
+//	HWLAB_PSP_TEST_EEP=1    also opt in to the EEP save probe
+//	HWLAB_PSP_TEST_POWER_CYCLE=1  interactive EEP power-cycle probe
+//	HWLAB_PSP_TEST_UNPLUG=1  interactive unplug/replug probe
+//	HWLAB_PSP_TEST_FORMAT_SWITCH=1  interactive response-format probes
 //	HWLAB_PSP_VOLTAGE_MV   safe-cycle voltage (default 5000, 5 V)
 //	HWLAB_PSP_CURRENT_MA   safe-cycle current limit (default 100, 0.10 A)
 //	HWLAB_PSP_POWER_W      safe-cycle power limit (default 1 W)
@@ -60,6 +65,32 @@ func hwHostEntries(t *testing.T) []Entry {
 		t.Skip("no PSP configured: set HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0")
 	}
 	return entries
+}
+
+// hwEntry selects the configured entry by HWLAB_PSP_DEVICE, or the only entry.
+func hwEntry(t *testing.T) Entry {
+	t.Helper()
+	entries := hwHostEntries(t)
+	want := os.Getenv("HWLAB_PSP_DEVICE")
+	var ids []string
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+		if want == "" && len(entries) == 1 || want != "" && e.ID == want {
+			return e
+		}
+	}
+	if want == "" {
+		t.Fatalf("%d PSP devices configured (%s); set HWLAB_PSP_DEVICE to one of them", len(entries), strings.Join(ids, ", "))
+	}
+	t.Fatalf("psp device %q is not configured (%s)", want, strings.Join(ids, ", "))
+	return Entry{}
+}
+
+func hwRequireOutput(t *testing.T, what string) {
+	t.Helper()
+	if os.Getenv("HWLAB_PSP_TEST_OUTPUT") != "1" {
+		t.Skipf("set HWLAB_PSP_TEST_OUTPUT=1 to %s", what)
+	}
 }
 
 func hwDevice(t *testing.T) (*Plugin, string, map[string]any) {
@@ -234,19 +265,11 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 // them as PowerSource methods. It closes with off_on_close set.
 func hwRawDevice(t *testing.T) (*device, protocol.Profile) {
 	t.Helper()
-	entries := hwHostEntries(t)
-	want := os.Getenv("HWLAB_PSP_DEVICE")
-	var e Entry
-	found := false
-	for _, c := range entries {
-		if want == "" && len(entries) == 1 || want != "" && c.ID == want {
-			e, found = c, true
-		}
+	e := hwEntry(t)
+	cfg := map[string]any{
+		"off_on_close": os.Getenv("HWLAB_PSP_TEST_OUTPUT") == "1",
+		"timeout_ms":   2000.0,
 	}
-	if !found {
-		t.Fatalf("%d PSP devices configured; set HWLAB_PSP_DEVICE to select one", len(entries))
-	}
-	cfg := map[string]any{"off_on_close": true, "timeout_ms": 2000.0}
 	if m := os.Getenv("HWLAB_PSP_MODEL"); m != "" {
 		cfg["model"] = m
 	}
@@ -562,6 +585,7 @@ func TestHardwarePSPEEP(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_EEP") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_EEP=1 to save safe settings to internal memory")
 	}
+	hwRequireOutput(t, "save safe settings to internal memory")
 	d, _ := hwRawDevice(t)
 	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
 	hwSend(t, d, protocol.SetVoltageLimit(5), 200*time.Millisecond)
@@ -830,6 +854,7 @@ func TestHardwarePSPBoundarySetpoints(t *testing.T) {
 // TestHardwarePSPDTRDependency verifies that deasserting DTR suppresses
 // replies and reasserting it restores communication.
 func TestHardwarePSPDTRDependency(t *testing.T) {
+	hwRequireOutput(t, "change DTR and restore safe setpoints")
 	d, _ := hwRawDevice(t)
 	defer func() { _ = d.port.SetDTR(true) }()
 	d.mu.Lock()
@@ -1002,17 +1027,14 @@ func TestHardwarePSPResponseFormat(t *testing.T) {
 // TestHardwarePSP9600Baud probes optional 9600 baud operation. Unsupported
 // firmware is skipped and documented; the port is reopened at 2400 afterwards.
 func TestHardwarePSP9600Baud(t *testing.T) {
-	entries := hwHostEntries(t)
-	e := entries[0]
+	e := hwEntry(t)
 	opts := defaultOptions(e)
 	opts.baud = 9600
 	opts.timeout = 600 * time.Millisecond
-	opts.offOnClose = true
 	d, err := openDevice(defaultOpen, e, opts)
 	if err != nil {
 		t.Logf("9600 baud: no response from this unit (%v); verifying 2400 baud still works", err)
 		rec := defaultOptions(e)
-		rec.offOnClose = true
 		d2400, err := openDevice(defaultOpen, e, rec)
 		if err != nil {
 			t.Fatalf("2400 baud recovery failed: %v", err)
@@ -1090,6 +1112,7 @@ func TestHardwarePSPEEPPowerCycleProbe(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_POWER_CYCLE") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_POWER_CYCLE=1 to run the interactive power-cycle probe")
 	}
+	hwRequireOutput(t, "save settings, change them, and restore safe settings across a power cycle")
 	d, _ := hwRawDevice(t)
 	hwSend(t, d, protocol.OutputOff(), outputOffSettle)
 
@@ -1155,11 +1178,13 @@ func TestHardwarePSPUnplugReplugProbe(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_UNPLUG") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_UNPLUG=1 to run the interactive unplug/replug probe")
 	}
-	entries := hwHostEntries(t)
-	e := entries[0]
+	e := hwEntry(t)
 	p := New()
 	ctx := context.Background()
-	cfg := map[string]any{"timeout_ms": 1000.0, "off_on_close": true}
+	cfg := map[string]any{
+		"timeout_ms":   1000.0,
+		"off_on_close": os.Getenv("HWLAB_PSP_TEST_OUTPUT") == "1",
+	}
 	if err := p.OpenDevice(ctx, e.ID, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -1277,6 +1302,7 @@ func TestHardwarePSPFormatSetNonA(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")
 	}
+	hwRequireOutput(t, "switch the response format and restore safe setpoints")
 	d, _ := hwRawDevice(t)
 	hwRestoreSafe(t, d)
 	fmt.Fprintln(os.Stderr, ">>> FORMAT PROBE 1/2: switch the PSP OFF until display dark, wait ~5 s, switch ON; the test sends URPSP2 automatically within 15 s.")
@@ -1303,8 +1329,8 @@ func TestHardwarePSPFormatRestoreA(t *testing.T) {
 	if os.Getenv("HWLAB_PSP_TEST_FORMAT_SWITCH") != "1" {
 		t.Skip("set HWLAB_PSP_TEST_FORMAT_SWITCH=1 to run the interactive format probe")
 	}
-	entries := hwHostEntries(t)
-	e := entries[0]
+	hwRequireOutput(t, "switch the response format and restore safe setpoints")
+	e := hwEntry(t)
 	port, err := OpenPort(e.Path, e.Baud)
 	if err != nil {
 		t.Fatal(err)
