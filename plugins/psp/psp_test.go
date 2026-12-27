@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/pkg/pluginsdk"
 	"github.com/faronov/hwlab/plugins/psp/protocol"
+	"github.com/faronov/hwlab/plugins/uart"
 )
 
 func newTestPlugin(f *fakePSP) *Plugin {
@@ -66,8 +68,8 @@ func TestInfo(t *testing.T) {
 	if len(info.GetCapabilities()) != 1 || info.GetCapabilities()[0].GetId() != pluginv1.CapPowerSource {
 		t.Fatalf("capabilities = %+v", info.GetCapabilities())
 	}
-	if len(info.GetDangerousConfigKeys()) != 0 {
-		t.Errorf("dangerous config keys = %v", info.GetDangerousConfigKeys())
+	if got := info.GetDangerousConfigKeys(); !reflect.DeepEqual(got, []string{"dtr", "off_on_close"}) {
+		t.Errorf("dangerous config keys = %v", got)
 	}
 	seen := map[string]*pluginv1.MethodSpec{}
 	for _, m := range info.GetMethods() {
@@ -269,6 +271,129 @@ func TestConfigPortMustMatchSelectedEntry(t *testing.T) {
 		t.Errorf("opened path = %q, want /dev/psp-a", openedPath)
 	}
 	_ = p.CloseDevice(ctx, "a")
+}
+
+func TestPrepareConfig(t *testing.T) {
+	entry := Entry{ID: "psu", Path: "/dev/ttyUSB0", Baud: 2400, Source: "env"}
+	touched := false
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			touched = true
+			return nil, errors.New("PrepareConfig must not open the port")
+		},
+	)
+	ctx := context.Background()
+	pc, err := p.PrepareConfig(ctx, "psu", map[string]any{
+		"model": "psp-603", "baud": 9600.0, "dtr": false, "off_on_close": true,
+	}, pluginv1.ConfigUse_CONFIG_USE_CONTROL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if touched {
+		t.Fatal("PrepareConfig opened the port")
+	}
+	wantCfg := map[string]any{
+		"model": "psp-603", "baud": 9600.0, "timeout_ms": 2000.0,
+		"dtr": false, "off_on_close": true, "port": "/dev/ttyUSB0",
+	}
+	if !reflect.DeepEqual(pc.Config, wantCfg) {
+		t.Errorf("effective config = %#v, want %#v", pc.Config, wantCfg)
+	}
+	if len(pc.Dangers) != 2 || pc.Dangers[0].GetKey() != "dtr" || pc.Dangers[1].GetKey() != "off_on_close" ||
+		!strings.Contains(pc.Dangers[0].GetDescription(), "deasserts DTR") ||
+		!strings.Contains(pc.Dangers[1].GetDescription(), "KOD") {
+		t.Errorf("dangers = %+v", pc.Dangers)
+	}
+	again, err := p.PrepareConfig(ctx, "psu", pc.Config, pluginv1.ConfigUse_CONFIG_USE_CONTROL)
+	if err != nil || !reflect.DeepEqual(again.Config, pc.Config) || len(again.Dangers) != len(pc.Dangers) ||
+		again.Dangers[0].GetDescription() != pc.Dangers[0].GetDescription() ||
+		again.Dangers[1].GetDescription() != pc.Dangers[1].GetDescription() {
+		t.Errorf("reprepare = %+v, %v; want same as %+v", again, err, pc)
+	}
+
+	defaults, err := p.PrepareConfig(ctx, "psu", nil, pluginv1.ConfigUse_CONFIG_USE_CONTROL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaults.Config["model"] != "psp-2010" || defaults.Config["baud"] != 2400.0 ||
+		defaults.Config["dtr"] != true || defaults.Config["off_on_close"] != false {
+		t.Errorf("default effective config = %#v", defaults.Config)
+	}
+	if len(defaults.Dangers) != 1 || defaults.Dangers[0].GetKey() != "dtr" ||
+		!strings.Contains(defaults.Dangers[0].GetDescription(), "asserts DTR") {
+		t.Errorf("default dangers = %+v", defaults.Dangers)
+	}
+
+	for _, cfg := range []map[string]any{
+		{"model": "psp-999"}, {"dtr": "no"}, {"off_on_close": 1.0}, {"port": "/dev/ttyUSB1"}, {"extra": true},
+	} {
+		if _, err := p.PrepareConfig(ctx, "psu", cfg, pluginv1.ConfigUse_CONFIG_USE_CONTROL); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("PrepareConfig(%v) err = %v, want InvalidArgument", cfg, err)
+		}
+	}
+	if _, err := p.PrepareConfig(ctx, "missing", nil, pluginv1.ConfigUse_CONFIG_USE_CONTROL); status.Code(err) != codes.NotFound {
+		t.Errorf("PrepareConfig(missing) err = %v, want NotFound", err)
+	}
+}
+
+func TestDTRAppliedDuringOpen(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	oldOpen := openSerial
+	t.Cleanup(func() { openSerial = oldOpen })
+	var modes []*bool
+	var ports []*scriptedPort
+	openSerial = func(path string, mode uart.Mode) (Port, error) {
+		var dtr *bool
+		if mode.DTR != nil {
+			v := *mode.DTR
+			dtr = &v
+		}
+		modes = append(modes, dtr)
+		sp := &scriptedPort{
+			dtr:        dtr != nil && *dtr,
+			setDTRFail: errors.New("SetDTR must not be called after open"),
+			reply: func(cmd string) string {
+				if cmd == "L" {
+					return good
+				}
+				return ""
+			},
+		}
+		ports = append(ports, sp)
+		return sp, nil
+	}
+	entry := Entry{ID: "psu", Path: "/dev/ttyUSB0", Baud: 2400, Source: "env"}
+	p := NewWith(func() ([]Entry, error) { return []Entry{entry}, nil }, defaultOpen)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"dtr": false}); err != nil {
+		t.Fatalf("open dtr:false: %v", err)
+	}
+	if len(modes) != 1 || modes[0] == nil || *modes[0] || ports[0].dtr {
+		t.Errorf("open dtr:false modes=%v port.dtr=%v, want DTR false during open", modes, ports[0].dtr)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatalf("open default dtr: %v", err)
+	}
+	if len(modes) != 2 || modes[1] == nil || !*modes[1] || !ports[1].dtr {
+		t.Errorf("open default modes=%v port.dtr=%v, want DTR true during open", modes, ports[1].dtr)
+	}
+	if err := p.CloseDevice(ctx, "psu"); err != nil {
+		t.Fatal(err)
+	}
+
+	ptyEntry := Entry{ID: "pty", Path: "/dev/pts/42", Baud: 2400, Source: "env"}
+	pp := NewWith(func() ([]Entry, error) { return []Entry{ptyEntry}, nil }, defaultOpen)
+	if err := pp.OpenDevice(ctx, "pty", map[string]any{"dtr": false}); err != nil {
+		t.Fatalf("open pty: %v", err)
+	}
+	if len(modes) != 3 || modes[2] != nil {
+		t.Errorf("pty open mode DTR = %v, want unset (PTYs have no modem lines)", modes[2])
+	}
+	_ = pp.CloseDevice(ctx, "pty")
 }
 
 func TestOpenProbeAndDTR(t *testing.T) {

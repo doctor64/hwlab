@@ -145,8 +145,9 @@ device, then driven with `hwlab invoke psp/psu PowerSource.set_voltage --arg
 mv=3300 --yes` or as control-device steps in an experiment. The model is part
 of the configured entry so CLI/MCP calls use its limits directly. Device config
 also accepts `baud`, `model` (`psp-2010`/`psp-405`/`psp-603`; overrides the
-entry model), `timeout_ms`, `port`/`path`, `off_on_close`: with
-`off_on_close: true` close sends `KOD`,
+entry model), `timeout_ms`, `port`/`path`, `off_on_close`: `dtr` and
+`off_on_close` are dangerous config keys requiring confirmation even for a
+status-only experiment. With `off_on_close: true` close sends `KOD`,
 verifies the output is off, and returns `MAY STILL BE ON` if it cannot
 confirm; malformed `HWLAB_PSP_HOSTS` entries are reported as an error listing
 the skipped entries, duplicate configured ports are refused, and config

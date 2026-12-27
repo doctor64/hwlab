@@ -47,10 +47,15 @@ explicit `requested`/`effective` maps plus the full post-command `status`;
 `effective` is parsed from the device's `L` reply, so clamped or coupled
 limits are visible (e.g. `SI 10.00` reporting `I9.99`). `set_output` verifies
 the requested `output_on` flag within a bounded retry window and fails if the
-output does not switch. No open/capture config applies a setpoint, so there
-are no `DangerousConfigKeys`. The protocol package encodes/parses `EEP`, offsets,
-step-mode and increment/max commands, and they were verified on hardware, but
-they are not exposed as plugin methods yet.
+output does not switch. No open/capture config applies a setpoint, but `dtr`
+and `off_on_close` change hardware and are declared `DangerousConfigKeys`.
+`PrepareConfig` validates the config without opening the port and returns the
+effective config (`model`, `baud`, `timeout_ms`, `dtr`, `off_on_close`, and
+`port` for a serial entry) plus danger descriptions for the effective DTR
+level and close policy, so even an experiment with only `status` needs
+confirmation when its config drives those settings. The protocol package
+encodes/parses `EEP`, offsets, step-mode and increment/max commands, and they
+were verified on hardware, but they are not exposed as plugin methods yet.
 
 Integer milli-units follow the `ppk2` `PowerSource.set_voltage` contract and
 avoid float/JSON ambiguity. Model profiles enforce both ratings and resolution.
@@ -94,7 +99,10 @@ sending `L` to an unknown serial device can disturb it.
   config:
   `{"port":"/dev/ttyUSB0","baud":2400,"model":"psp-2010","timeout_ms":2000,"dtr":true,"off_on_close":false}`.
   `dtr` is the explicit desired level of the DTR modem line: default true
-  asserts it, false deasserts it (both call `SetDTR`); pseudo-terminal paths
+  asserts it, false deasserts it. For a real serial port the level is applied
+  through `uart.Mode.DTR` (`serial.Mode.InitialStatusBits`) while the port is
+  opened, rather than a separate `SetDTR` afterwards; injected openers that do
+  not apply it during open get the fallback `SetDTR`. Pseudo-terminal paths
   such as `/dev/pts/N` have no modem lines and skip the DTR ioctl.
   `off_on_close: true` sends `KOD` and verifies `output_on=false` before
   closing (returning `MAY STILL BE ON` if unconfirmed).

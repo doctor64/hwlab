@@ -98,17 +98,30 @@ type Port interface {
 }
 
 // OpenPort opens a serial port in the mode the supply uses (8N1, no flow
-// control) at baud. It is a variable so tests can replace it; production code
-// uses uart.OpenPort.
+// control) at baud, without changing DTR.
 func OpenPort(path string, baud int) (Port, error) {
-	p, err := uart.OpenPort(path, uart.Mode{
-		Baud: baud, DataBits: 8, Parity: "none", StopBits: "1", Flow: uart.FlowNone,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return p, nil
+	return openPort(path, baud, nil)
 }
+
+// openSerial is uart.OpenPort; tests replace it to inspect the open Mode.
+var openSerial = func(path string, mode uart.Mode) (Port, error) {
+	return uart.OpenPort(path, mode)
+}
+
+func openPort(path string, baud int, dtr *bool) (Port, error) {
+	mode := uart.Mode{
+		Baud: baud, DataBits: 8, Parity: "none", StopBits: "1", Flow: uart.FlowNone,
+	}
+	if dtr != nil && !isPtyPath(path) {
+		v := *dtr
+		mode.DTR = &v
+	}
+	return openSerial(path, mode)
+}
+
+type dtrSetAtOpenPort struct{ Port }
+
+func (dtrSetAtOpenPort) dtrSetAtOpen() {}
 
 type device struct {
 	id     string
@@ -143,6 +156,8 @@ func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	dtr := opts.dtr
+	e.openDTR = &dtr
 	port, err := open(e, opts.path, opts.baud)
 	if err != nil {
 		return nil, err
@@ -154,12 +169,16 @@ func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) 
 	if !isPtyPath(opts.path) {
 		// dtr is the explicit desired DTR level: true asserts it (pin 4 /
 		// +12 V), false deasserts it. PTYs have no modem lines and skip this.
-		if err := port.SetDTR(opts.dtr); err != nil {
-			_ = port.Close()
-			if opts.dtr {
-				return nil, fmt.Errorf("assert DTR (needed for pin 4 / +12 V and readback): %w", err)
+		// defaultOpen applies it in the serial open mode; injected openers
+		// that do not apply it there get the fallback SetDTR.
+		if _, setAtOpen := port.(interface{ dtrSetAtOpen() }); !setAtOpen {
+			if err := port.SetDTR(opts.dtr); err != nil {
+				_ = port.Close()
+				if opts.dtr {
+					return nil, fmt.Errorf("assert DTR (needed for pin 4 / +12 V and readback): %w", err)
+				}
+				return nil, fmt.Errorf("deassert DTR: %w", err)
 			}
-			return nil, fmt.Errorf("deassert DTR: %w", err)
 		}
 	}
 	d := &device{

@@ -311,6 +311,40 @@ func TestAbortExperimentAfterKOEDoesNotLeaveOutputOn(t *testing.T) {
 	waitFakeOn(t, f, false)
 }
 
+// A control experiment that only reads status still needs confirmation when
+// its configuration changes dtr/off_on_close.
+func TestStatusOnlyExperimentConfigNeedsConfirmation(t *testing.T) {
+	a, f := newPTYApp(t)
+	exp := &experiment.Experiment{
+		Name: "psp-status-config", Duration: experiment.Duration(200 * time.Millisecond),
+		Devices: []experiment.DeviceSpec{{
+			Alias: "psu", Plugin: "psp", Device: "psu",
+			Requires: []string{pluginv1.CapPowerSource},
+			Config:   map[string]any{"dtr": false, "off_on_close": true, "timeout_ms": 1000.0},
+		}},
+		Steps: []experiment.Step{
+			{Name: "s", At: experiment.Duration(20 * time.Millisecond), Device: "psu", Call: "PowerSource.status"},
+		},
+	}
+	ctx := context.Background()
+	if _, err := a.RunExperiment(ctx, exp, false); !policy.IsConfirmationRequired(err) {
+		t.Fatalf("unconfirmed status-only run: want confirmation required, got %v", err)
+	}
+	f.mu.Lock()
+	commands := f.commandCount
+	f.mu.Unlock()
+	if commands != 0 {
+		t.Fatalf("unconfirmed status-only run sent %d commands", commands)
+	}
+	res, err := a.RunExperiment(ctx, exp, true)
+	if err != nil {
+		t.Fatalf("confirmed status-only run: %v", err)
+	}
+	if res.Status != "complete" || res.Error != "" {
+		t.Errorf("run = %+v", res)
+	}
+}
+
 // A failed step ends the run; off_on_close must still switch the output off.
 func TestFailedStepStillClosesOutput(t *testing.T) {
 	a, f := newPTYApp(t)

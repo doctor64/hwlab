@@ -48,6 +48,10 @@ type Entry struct {
 	Model  string // canonical profile name ("psp-2010" default when empty)
 	Source string // "env" or "fake"
 	Fake   bool
+
+	// openDTR is set on the copy passed to an Opener so defaultOpen can apply
+	// the modem line while opening the port.
+	openDTR *bool
 }
 
 // Lister enumerates configured supplies.
@@ -146,9 +150,27 @@ func (p *Plugin) idLock(id string) *ctxLock {
 
 func defaultOpen(e Entry, path string, baud int) (Port, error) {
 	if e.Fake {
-		return newFakePSP(), nil
+		f := newFakePSP()
+		if e.openDTR != nil {
+			if err := f.SetDTR(*e.openDTR); err != nil {
+				return nil, err
+			}
+			return &dtrSetAtOpenPort{Port: f}, nil
+		}
+		return f, nil
 	}
-	return OpenPort(path, baud)
+	var dtr *bool
+	if e.openDTR != nil && !isPtyPath(path) {
+		dtr = e.openDTR
+	}
+	p, err := openPort(path, baud, dtr)
+	if err != nil {
+		return nil, err
+	}
+	if dtr != nil {
+		return &dtrSetAtOpenPort{Port: p}, nil
+	}
+	return p, nil
 }
 
 func parseHosts(v string) ([]Entry, error) {
@@ -283,9 +305,54 @@ func (p *Plugin) Info() *pluginv1.PluginInfo {
 				`{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false}`,
 				pluginv1.Danger_DANGER_CONFIRM),
 		},
-		// No DangerousConfigKeys: no capture or open applies a setpoint; only
-		// explicit method calls change the output.
+		// DTR drives pin 4 (+12 V on the GTL-232A cable) and off_on_close can
+		// switch the output during CloseDevice; PrepareConfig names both.
+		DangerousConfigKeys: []string{"dtr", "off_on_close"},
 	}
+}
+
+// PrepareConfig implements pluginsdk.ConfigPreparer. It validates the
+// configuration without opening the device and names the hardware effects of
+// the effective DTR level and close policy.
+func (p *Plugin) PrepareConfig(_ context.Context, id string, cfg map[string]any, _ pluginv1.ConfigUse) (*pluginsdk.PreparedConfig, error) {
+	e, err := p.find(id)
+	if err != nil {
+		return nil, err
+	}
+	o, err := parseOptions(defaultOptions(e), cfg)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	out := &pluginsdk.PreparedConfig{Config: effectiveConfig(o)}
+	if o.dtr {
+		out.Dangers = append(out.Dangers, &pluginv1.ConfigDanger{
+			Key: "dtr", Description: "asserts DTR (pin 4 / +12 V, needed for readback)",
+		})
+	} else {
+		out.Dangers = append(out.Dangers, &pluginv1.ConfigDanger{
+			Key: "dtr", Description: "deasserts DTR (pin 4 / +12 V off; the supply will not answer)",
+		})
+	}
+	if o.offOnClose {
+		out.Dangers = append(out.Dangers, &pluginv1.ConfigDanger{
+			Key: "off_on_close", Description: "sends KOD and verifies the output is off when the device closes",
+		})
+	}
+	return out, nil
+}
+
+func effectiveConfig(o options) map[string]any {
+	out := map[string]any{
+		"model":        strings.ToLower(o.model),
+		"baud":         float64(o.baud),
+		"timeout_ms":   float64(o.timeout / time.Millisecond),
+		"dtr":          o.dtr,
+		"off_on_close": o.offOnClose,
+	}
+	if o.path != "" {
+		out["port"] = o.path
+	}
+	return out
 }
 
 // ListDevices implements pluginsdk.Plugin.
