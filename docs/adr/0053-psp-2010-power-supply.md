@@ -35,7 +35,7 @@ capture stream.
 | Method | Danger | Args | Command | Notes |
 |---|---|---|---|---|
 | `status` | `SAFE` | — | `L` | One-shot snapshot of output V/A/W, limits, flags, `raw_flags` and full `raw` L reply. |
-| `set_voltage` | `CONFIRM` | `mv` int, model range, model step | `SV` | Setpoint; does not enable output. Followed by `L`. |
+| `set_voltage` | `CONFIRM` | `mv` int, model range, model step | `SV` | Setpoint; does not enable output. Allowed while the output is on only when `V` readback matches the requested value; refused when `mv` exceeds the voltage limit (clamped off-state `V` readback cannot confirm such a setpoint). Followed by `L`; success requires matching `V` readback. |
 | `set_voltage_limit` | `CONFIRM` | `v` int, 0..model max | `SU` | Whole volts; may adjust the power limit. Followed by `L`. |
 | `set_current_limit` | `CONFIRM` | `ma` int, model range/ceiling, 10 mA step | `SI` | Device auto-adjusts the power limit; returned `status` is authoritative. PSP-2010 maximum representable setting is 9990 mA despite the 10 A rating (`SI 10.00`/`SIM` returned `I9.99`). |
 | `set_power_limit` | `CONFIRM` | `w` int, 0..200 | `SP` | Device auto-adjusts the current limit; returned `status` is authoritative. |
@@ -147,9 +147,11 @@ strictly parseable `L` reply.
 - Setpoint commands (`SV`/`SU`/`SI`/`SP`) are idempotent and verified after
   sending: bounded polling/retries check the expected `L` field (`SU` exact
   voltage limit, `SI` exact current limit, `SP` requested/capacity-clamped
-  power, `SV` clamped voltage readback while output is off). A status that
-  never reflects the command returns `setpoint status not updated` instead of
-  silently returning the old snapshot.
+  power, `SV` exact requested readback). `SV` is allowed while the output is
+  on, with success requiring `V` readback to match; when off it is refused
+  above the voltage limit because the clamped `V` readback cannot confirm the
+  setpoint. A status that never confirms the command returns `setpoint status
+  not updated (not confirmed)` instead of silently returning the old snapshot.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port
@@ -160,7 +162,10 @@ strictly parseable `L` reply.
   Remote mode persists after the port closes and is only released by the
   front-panel `REM` key; the plugin cannot clear it and documents this.
 - Output is off by default and editable setpoints are allowed while off.
-  Experiments configure voltage/limits first, then `set_output`.
+  Experiments configure voltage/limits first, then `set_output`; `set_voltage`
+  also works while the output is on only when `V` readback confirms the
+  requested value, and requires the voltage to be within the active limit so
+  off-state readback is not clamped.
 - `CloseDevice` never changes output by default, so a transient
   `hwlab invoke psp/psu PowerSource.set_output on=true` persists. Experiments
   can set `off_on_close: true`; close then verifies the output is off using the

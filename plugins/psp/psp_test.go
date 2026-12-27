@@ -283,6 +283,14 @@ func TestValidationErrors(t *testing.T) {
 
 func TestModelLimitsAndResolutions(t *testing.T) {
 	f := newFakePSP()
+	prof, ok := protocol.ProfileFor("psp-603")
+	if !ok {
+		t.Fatal("missing psp-603 profile")
+	}
+	f.profile = prof
+	f.voltageLimit = prof.MaxVoltageLimitV
+	f.currentMA = fakeMaxCurrentMA(prof)
+	f.powerW = f.clampPowerTarget(prof.MaxPowerW)
 	p := newTestPlugin(f)
 	ctx := context.Background()
 	if err := p.OpenDevice(ctx, "psu", map[string]any{"model": "psp-603"}); err != nil {
@@ -308,6 +316,87 @@ func TestModelLimitsAndResolutions(t *testing.T) {
 	if _, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 60020.0}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("psp-603 accepted 60020 mV: %v", err)
 	}
+}
+
+func TestSetVoltageConfirmsReadback(t *testing.T) {
+	// While output is on, set_voltage is allowed but only reports success
+	// when V readback matches the requested setpoint.
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, p, "psu", "set_output", map[string]any{"on": true})
+	res := mustInvoke(t, p, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+	st := res["status"].(map[string]any)
+	if st["output_on"] != true || st["voltage_v"] != 3.3 {
+		t.Errorf("set_voltage while on status = %#v, want output_on=true voltage_v=3.3", st)
+	}
+	f.mu.Lock()
+	v, on := f.voltageMV, f.outputOn
+	f.mu.Unlock()
+	if v != 3300 || !on {
+		t.Errorf("state after set_voltage while on: voltage=%d on=%v, want 3300/true", v, on)
+	}
+	mustInvoke(t, p, "psu", "set_output", map[string]any{"on": false})
+	_ = p.CloseDevice(ctx, "psu")
+
+	// A dropped SV while output is on leaves the old output readback, which
+	// must end as not confirmed rather than success at the old voltage.
+	spOn := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return "V12.00A0.000W000.0U20I0.50P006F100010\r\n"
+		}
+		return ""
+	}}
+	pOn := pluginWithPort(spOn)
+	if err := pOn.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := invoke(t, pOn, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "not confirmed") {
+		t.Errorf("dropped SV while on err = %v, want Unavailable not confirmed", err)
+	}
+	_ = pOn.CloseDevice(ctx, "psu")
+
+	// A setpoint above the voltage limit would be clamped in off-state
+	// readback, so it cannot be confirmed; refuse it before sending SV.
+	f2 := newFakePSP()
+	p2 := newTestPlugin(f2)
+	if err := p2.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, p2, "psu", "set_voltage_limit", map[string]any{"v": 5.0})
+	_, err = invoke(t, p2, "psu", "set_voltage", map[string]any{"mv": 6000.0})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "not confirmed") {
+		t.Errorf("set_voltage above limit err = %v, want FailedPrecondition not confirmed", err)
+	}
+	f2.mu.Lock()
+	v2 := f2.voltageMV
+	f2.mu.Unlock()
+	if v2 != 0 {
+		t.Errorf("voltage after refused above-limit set_voltage = %d, want 0", v2)
+	}
+	_ = p2.CloseDevice(ctx, "psu")
+
+	// A dropped SV leaves off-state readback stale: retries must end in a
+	// not-confirmed error, never success on the old value.
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return "V03.30A0.000W000.0U20I0.10P002F000010\r\n"
+		}
+		return ""
+	}}
+	p3 := pluginWithPort(sp)
+	if err := p3.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = invoke(t, p3, "psu", "set_voltage", map[string]any{"mv": 5000.0})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "not confirmed") {
+		t.Errorf("dropped SV err = %v, want Unavailable not confirmed", err)
+	}
+	_ = p3.CloseDevice(ctx, "psu")
 }
 
 func TestUnknownCapabilityAndDevice(t *testing.T) {
@@ -570,6 +659,7 @@ func TestCommandsWritten(t *testing.T) {
 	sp.mu.Unlock()
 	want := []string{
 		"L", // probe
+		"L", // set_voltage preflight (output off, setpoint <= voltage limit)
 		"SV 03.30", "L",
 		"SU 12", "L",
 		"SI 1.10", "L",

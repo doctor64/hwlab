@@ -230,7 +230,7 @@ func (d *device) executeVerifiedCtx(ctx context.Context, command, target string,
 			}
 		}
 	}
-	return last, fmt.Errorf("setpoint status not updated after %d commands (%s; last L reply %q)", setpointVerifyAttempts, target, last.Reply)
+	return last, fmt.Errorf("setpoint status not updated (not confirmed) after %d commands (%s; last L reply %q)", setpointVerifyAttempts, target, last.Reply)
 }
 
 // setOutput sends KOE/KOD and verifies the output_on flag in the subsequent

@@ -147,9 +147,12 @@ control-device steps in an experiment. Device config also accepts
 `port`/`path`, `off_on_close`: with `off_on_close: true` close sends `KOD`,
 verifies the output is off, and returns `MAY STILL BE ON` if it cannot
 confirm; malformed `HWLAB_PSP_HOSTS` entries are reported as an error listing
-the skipped entries. `status` is a one-shot snapshot; continuous readback
-capture is deferred. Remote mode locks the front panel until the `REM` key is
-pressed — see [ADR 0053](docs/adr/0053-psp-2010-power-supply.md).
+the skipped entries. `set_voltage` is allowed while the output is on but
+succeeds only when `V` readback confirms the requested value; it is refused
+above the active voltage limit because off-state readback would be clamped.
+`status` is a one-shot snapshot; continuous readback capture is deferred.
+Remote mode locks the front panel until the `REM` key is pressed — see
+[ADR 0053](docs/adr/0053-psp-2010-power-supply.md).
 
 ### 3. Experiment
 

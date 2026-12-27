@@ -477,18 +477,20 @@ func invokeMethod(ctx context.Context, d *device, method string, args map[string
 		if err := d.rating.ValidateVoltageMV(mv); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "set_voltage: %v", err)
 		}
+		// Off-state V readback is clamped to the voltage limit, so preflight
+		// the limit instead of reporting success from an uninformative
+		// readback. With the output on, V is the actual output and must match
+		// the requested setpoint below.
+		st, err := d.statusCtx(ctx)
+		if err != nil {
+			return nil, pluginError(err)
+		}
+		if limitMV := st.VoltageLimitV * 1000; mv > limitMV {
+			return nil, status.Errorf(codes.FailedPrecondition, "set_voltage: %d mV exceeds the current %d V voltage limit: setpoint not confirmed by the clamped off-state readback; raise set_voltage_limit first", mv, st.VoltageLimitV)
+		}
 		return apply(ctx, d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV },
 			func(st protocol.Status) bool {
-				if st.OutputOn {
-					// V readback is the loaded output while on; only the
-					// off-state readback is a clamped setpoint check.
-					return true
-				}
-				expectedMV := mv
-				if limit := st.VoltageLimitV * 1000; expectedMV > limit {
-					expectedMV = limit
-				}
-				return math.Abs(st.VoltageV-float64(expectedMV)/1000) <= 0.0005
+				return math.Abs(st.VoltageV-float64(mv)/1000) <= 0.0005
 			})
 
 	case "set_voltage_limit":

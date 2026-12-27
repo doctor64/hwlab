@@ -185,8 +185,8 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 	vLimit := hwEnvInt(t, "HWLAB_PSP_VOLTAGE_LIMIT_V", 5)
 
 	t.Logf("setting safe values: %d mV, %d mA, %d W, voltage limit %d V", mv, ma, w, vLimit)
-	mustInvoke(t, p, id, "set_voltage", map[string]any{"mv": float64(mv)})
 	mustInvoke(t, p, id, "set_voltage_limit", map[string]any{"v": float64(vLimit)})
+	mustInvoke(t, p, id, "set_voltage", map[string]any{"mv": float64(mv)})
 	mustInvoke(t, p, id, "set_power_limit", map[string]any{"w": float64(w)})
 	resI := mustInvoke(t, p, id, "set_current_limit", map[string]any{"ma": float64(ma)})
 	st := resI["status"].(map[string]any)
