@@ -184,8 +184,12 @@ strictly parseable `L` reply.
   until a second `KOD` clears it to `0.000`. `set_output` verifies the requested
   state with bounded retries, detects residual current, clears it with another
   `KOD`, and retries `KOE`; `set_output off` also retries `KOD` once when
-  residual current is present. A call that still cannot confirm the state
-  returns an error instead of reporting success.
+  residual current is present. A failed `set_output on` after `KOE` may have
+  reached the device rolls back with `KOD` under a fresh bounded background
+  deadline (independent of a cancelled caller context): confirmation reports
+  that the output was switched off, otherwise the error says `MAY STILL BE ON`.
+  A call that still cannot confirm the requested state returns an error
+  instead of reporting success.
 - The read-only `L` probe at open retries up to 3 times: the first probe after
   a fresh adapter open once had a corrupted leading field while immediate
   retries were clean.

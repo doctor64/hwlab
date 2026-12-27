@@ -32,6 +32,10 @@ const (
 	outputVerifyAttempts = 2
 	outputVerifyTimeout  = 1 * time.Second
 	outputVerifyPoll     = 100 * time.Millisecond
+	// outputRollbackTimeout bounds the background KOD confirmation after a
+	// power-on attempt whose result was not confirmed, independent of the
+	// caller's context.
+	outputRollbackTimeout = 3 * time.Second
 	// setpointVerifyAttempts/Timeout bound verification of SV/SU/SI/SP
 	// setpoint commands whose status must reflect the expected value.
 	setpointVerifyAttempts = 2
@@ -70,12 +74,16 @@ type writeError struct {
 func (e *writeError) Error() string { return e.err.Error() }
 func (e *writeError) Unwrap() error { return e.err }
 
+func writeMayHaveSent(err error) bool {
+	var we *writeError
+	return errors.As(err, &we) && we.sent
+}
+
 func sentErr(sent bool, err error) error {
 	if err == nil {
 		return nil
 	}
-	var we *writeError
-	if sent || (errors.As(err, &we) && we.sent) {
+	if sent || writeMayHaveSent(err) {
 		return markResultUnknown(err)
 	}
 	return err
@@ -305,47 +313,61 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 		target = "on"
 	}
 	sent := false
+	koeSent := false
+	fail := func(err error) (protocol.Status, error) {
+		err = sentErr(sent || koeSent, err)
+		if on && koeSent {
+			return protocol.Status{}, d.rollbackOutputLocked(err)
+		}
+		return protocol.Status{}, err
+	}
 	var last protocol.Status
 	for attempt := 0; attempt < outputVerifyAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return protocol.Status{}, sentErr(sent, err)
+			return fail(err)
 		}
 		if attempt > 0 && on && last.CurrentA > residualCurrentThresholdA {
 			// After a KOD the flag turns off before the current readback
 			// clears (~0.009-0.011 A); KOE is ignored in that state, and a
 			// second KOD clears it to 0.000. Do that before retrying KOE.
 			if err := d.writeLocked(protocol.OutputOff()); err != nil {
-				return protocol.Status{}, sentErr(sent, err)
+				return fail(err)
 			}
 			sent = true
 			if err := sleepContext(ctx, outputOffSettle); err != nil {
-				return protocol.Status{}, sentErr(sent, err)
+				return fail(err)
 			}
 			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
-				return protocol.Status{}, sentErr(sent, fmt.Errorf("clear residual output-off state: %w", err))
+				return fail(fmt.Errorf("clear residual output-off state: %w", err))
 			}
 			last = st
 		}
 		if err := d.writeLocked(cmd); err != nil {
-			return protocol.Status{}, sentErr(sent, err)
+			if on && writeMayHaveSent(err) {
+				koeSent = true
+			}
+			return fail(err)
 		}
 		sent = true
+		if on {
+			koeSent = true
+		}
 		if !on {
 			// The output-off relay/status changes ~0.3-0.4 s after KOD; an
 			// immediate L would return the stale output_on value.
 			if err := sleepContext(ctx, outputOffSettle); err != nil {
-				return protocol.Status{}, sentErr(sent, err)
+				return fail(err)
 			}
 		}
 		deadline := time.Now().Add(outputVerifyTimeout)
 		for {
 			if err := ctx.Err(); err != nil {
-				return protocol.Status{}, sentErr(sent, err)
+				return fail(err)
 			}
 			st, err := d.statusLockedCtx(ctx)
 			if err != nil {
-				return protocol.Status{}, sentErr(sent, fmt.Errorf("read status after output %s: %w", target, err))
+				return fail(fmt.Errorf("read status after output %s: %w", target, err))
 			}
 			last = st
 			if on {
@@ -369,11 +391,23 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 				break
 			}
 			if err := sleepContext(ctx, outputVerifyPoll); err != nil {
-				return protocol.Status{}, sentErr(sent, err)
+				return fail(err)
 			}
 		}
 	}
-	return last, sentErr(sent, fmt.Errorf("output did not switch %s after %d commands (status output_on=%v)", target, outputVerifyAttempts, last.OutputOn))
+	return fail(fmt.Errorf("output did not switch %s after %d commands (status output_on=%v)", target, outputVerifyAttempts, last.OutputOn))
+}
+
+// rollbackOutputLocked switches the output off after a failed power-on with a
+// fresh bounded context: the caller may have cancelled, but the output could
+// still be on. It says whether the off state was confirmed.
+func (d *device) rollbackOutputLocked(cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), outputRollbackTimeout)
+	defer cancel()
+	if _, err := d.setOutputLocked(ctx, false); err != nil {
+		return fmt.Errorf("%w; output off not confirmed (MAY STILL BE ON): %w", cause, err)
+	}
+	return fmt.Errorf("%w; the output was switched off", cause)
 }
 
 func (d *device) statusLockedCtx(ctx context.Context) (protocol.Status, error) {

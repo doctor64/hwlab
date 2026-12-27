@@ -1566,6 +1566,174 @@ func TestSetOutputVerifiesStateAndRetries(t *testing.T) {
 	_ = p2.CloseDevice(context.Background(), "psu")
 }
 
+func TestFailedPowerOnRollsBackOutput(t *testing.T) {
+	statusLine := func(on bool) string {
+		flags := "000010"
+		if on {
+			flags = "100010"
+		}
+		return "V05.00A0.000W000.0U20I0.10P002F" + flags + "\r\n"
+	}
+
+	t.Run("KOD confirms off after lost KOE reply", func(t *testing.T) {
+		lostNextL := false
+		sp := &scriptedPort{reply: func(cmd string) string {
+			switch cmd {
+			case "KOE":
+				lostNextL = true
+				return ""
+			case "L":
+				if lostNextL {
+					lostNextL = false
+					return "" // status after KOE is lost
+				}
+				return statusLine(false)
+			}
+			return ""
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "the output was switched off") || strings.Contains(err.Error(), "MAY STILL BE ON") {
+			t.Errorf("rollback success err = %v", err)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L|KOE|L|KOD|L" {
+			t.Errorf("writes = %v, want probe, KOE, lost L, rollback KOD, off L", writes)
+		}
+	})
+
+	t.Run("rollback ignores caller cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return statusLine(false)
+			}
+			return ""
+		}, afterWrite: func(cmd string) {
+			if cmd == "KOE" {
+				cancel()
+			}
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+		_, err := p.Invoke(ctx, &pluginv1.InvokeRequest{
+			DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "set_output",
+			Args: mustStruct(t, map[string]any{"on": true}),
+		})
+		if status.Code(err) != codes.Canceled || !strings.Contains(err.Error(), "the output was switched off") ||
+			!strings.Contains(err.Error(), ResultUnknown) {
+			t.Errorf("canceled rollback err = %v", err)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L|KOE|KOD|L" {
+			t.Errorf("writes = %v, want probe, KOE, background KOD, off L", writes)
+		}
+	})
+
+	t.Run("rollback failure says MAY STILL BE ON", func(t *testing.T) {
+		calls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd != "L" {
+				return ""
+			}
+			calls++
+			if calls == 1 {
+				return statusLine(false) // probe
+			}
+			return "" // every confirmation L is lost
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "MAY STILL BE ON") {
+			t.Errorf("failed rollback err = %v, want Unavailable with %s and MAY STILL BE ON", err, ResultUnknown)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if len(writes) < 5 || writes[1] != "KOE" || writes[3] != "KOD" {
+			t.Errorf("writes = %v, want KOE then rollback KOD attempts", writes)
+		}
+	})
+
+	t.Run("KOE zero-byte failure does not roll back", func(t *testing.T) {
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return statusLine(false)
+			}
+			return ""
+		}, writeFailOn: func(cmd string) (int, error) {
+			if cmd == "KOE" {
+				return 0, errors.New("write boom")
+			}
+			return 0, nil
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), ResultUnknown) ||
+			strings.Contains(err.Error(), "MAY STILL BE ON") {
+			t.Errorf("zero-byte KOE err = %v, want plain Unavailable", err)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L" {
+			t.Errorf("writes = %v, want only the probe L", writes)
+		}
+	})
+
+	t.Run("partial KOE write triggers rollback", func(t *testing.T) {
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return statusLine(false)
+			}
+			return ""
+		}, writeFailOn: func(cmd string) (int, error) {
+			if cmd == "KOE" {
+				return 1, errors.New("partial write boom")
+			}
+			return 0, nil
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "the output was switched off") {
+			t.Errorf("partial KOE err = %v, want rolled-back unknown outcome", err)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "L|KOD|L" {
+			t.Errorf("writes = %v, want probe, rollback KOD, off L", writes)
+		}
+	})
+}
+
 func TestSetOutputClearsResidualOffBeforeRetryKOE(t *testing.T) {
 	// Real hardware leaves ~0.01 A current readback after a first KOD even
 	// though output_on is false; KOE is ignored until a second KOD clears it.
