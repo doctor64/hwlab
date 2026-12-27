@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,28 +131,115 @@ func TestParseHosts(t *testing.T) {
 func TestParseOptions(t *testing.T) {
 	base := defaultOptions(Entry{ID: "psu", Path: "/dev/ttyUSB0", Baud: 2400, Source: "env"})
 	o, err := parseOptions(base, map[string]any{
-		"model": "PSP-603", "baud": 9600.0, "timeout_ms": 500.0, "port": "/dev/tty9", "dtr": false, "off_on_close": true,
+		"model": "PSP-603", "baud": 9600.0, "timeout_ms": 500.0, "port": "/dev/ttyUSB0", "dtr": false, "off_on_close": true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if o.model != "PSP-603" || o.profile.MaxCurrentMA != 3500 || o.profile.SetVoltageStepMV != 20 ||
-		o.baud != 9600 || o.timeout != 500*time.Millisecond || o.path != "/dev/tty9" || o.dtr || !o.offOnClose {
+		o.baud != 9600 || o.timeout != 500*time.Millisecond || o.path != "/dev/ttyUSB0" || o.dtr || !o.offOnClose {
 		t.Errorf("options = %+v", o)
 	}
-	if o2, err := parseOptions(base, map[string]any{"path": "/dev/tty8", "port": "/dev/tty8"}); err != nil || o2.path != "/dev/tty8" {
+	if o2, err := parseOptions(base, map[string]any{"path": "/dev/ttyUSB0", "port": "/dev/ttyUSB0"}); err != nil || o2.path != "/dev/ttyUSB0" {
 		t.Errorf("same path/port: %+v %v", o2, err)
+	}
+	dir := t.TempDir()
+	realPort := filepath.Join(dir, "ttyUSB0")
+	if err := os.WriteFile(realPort, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "ttyAlias")
+	if err := os.Symlink(realPort, alias); err != nil {
+		t.Fatal(err)
+	}
+	aliasBase := defaultOptions(Entry{ID: "psu", Path: realPort, Baud: 2400, Source: "env"})
+	if o3, err := parseOptions(aliasBase, map[string]any{"port": alias}); err != nil || o3.path != alias {
+		t.Errorf("same port via symlink: %+v %v", o3, err)
+	}
+	fake := defaultOptions(Entry{ID: FakeID, Source: "fake", Fake: true, Baud: 2400})
+	if _, err := parseOptions(fake, map[string]any{"path": "/dev/ttyUSB0"}); err == nil {
+		t.Error("fake entry accepted a serial path override")
 	}
 	bad := []map[string]any{
 		{"model": "psp-999"}, {"model": 3.0}, {"baud": 0.0}, {"baud": 1.5}, {"timeout_ms": 0.0},
 		{"timeout_ms": 60001.0}, {"path": ""}, {"path": "/dev/a", "port": "/dev/b"}, {"dtr": "yes"},
-		{"off_on_close": 1.0}, {"typo": true},
+		{"off_on_close": 1.0}, {"typo": true}, {"path": "/dev/ttyUSB1"}, {"port": "/dev/ttyUSB1"},
 	}
 	for _, cfg := range bad {
 		if _, err := parseOptions(base, cfg); err == nil {
 			t.Errorf("parseOptions(%v) accepted", cfg)
 		}
 	}
+}
+
+func TestDuplicatePortsRefused(t *testing.T) {
+	if _, err := parseHosts("a=/dev/ttyUSB0,b=/dev/ttyUSB0"); err == nil || !strings.Contains(err.Error(), "both use port") {
+		t.Errorf("parseHosts duplicate err = %v", err)
+	}
+	dir := t.TempDir()
+	port := filepath.Join(dir, "ttyUSB0")
+	alias := filepath.Join(dir, "ttyAlias")
+	if err := os.WriteFile(port, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(port, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseHosts("a=" + port + ",b=" + alias); err == nil || !strings.Contains(err.Error(), "both use port") {
+		t.Errorf("parseHosts symlink duplicate err = %v", err)
+	}
+
+	entries := []Entry{
+		{ID: "a", Path: "/dev/psp-a", Baud: 2400, Source: "env"},
+		{ID: "b", Path: "/dev/psp-a", Baud: 2400, Source: "env"},
+	}
+	opened := false
+	p := NewWith(
+		func() ([]Entry, error) { return entries, nil },
+		func(Entry, string, int) (Port, error) { opened = true; return newFakePSP(), nil },
+	)
+	ctx := context.Background()
+	if _, err := p.ListDevices(ctx); err == nil || !strings.Contains(err.Error(), "both use port") {
+		t.Errorf("ListDevices duplicate err = %v", err)
+	}
+	if err := p.OpenDevice(ctx, "a", nil); status.Code(err) != codes.FailedPrecondition || opened {
+		t.Errorf("OpenDevice duplicate err = %v opened=%v", err, opened)
+	}
+	if _, err := invoke(t, p, "a", "status", nil); status.Code(err) != codes.FailedPrecondition || opened {
+		t.Errorf("transient invoke duplicate err = %v opened=%v", err, opened)
+	}
+}
+
+func TestConfigPortMustMatchSelectedEntry(t *testing.T) {
+	entries := []Entry{
+		{ID: "a", Path: "/dev/psp-a", Baud: 2400, Source: "env"},
+		{ID: "b", Path: "/dev/psp-b", Baud: 2400, Source: "env"},
+	}
+	openedPath := ""
+	p := NewWith(
+		func() ([]Entry, error) { return entries, nil },
+		func(_ Entry, path string, _ int) (Port, error) {
+			openedPath = path
+			return newFakePSP(), nil
+		},
+	)
+	ctx := context.Background()
+	for _, cfg := range []map[string]any{{"path": "/dev/psp-b"}, {"port": "/dev/psp-b"}} {
+		err := p.OpenDevice(ctx, "a", cfg)
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "does not match") {
+			t.Errorf("OpenDevice(a, %v) err = %v, want InvalidArgument mismatch", cfg, err)
+		}
+		if openedPath != "" {
+			t.Errorf("mismatched config opened %q", openedPath)
+		}
+	}
+	if err := p.OpenDevice(ctx, "a", map[string]any{"port": "/dev/psp-a"}); err != nil {
+		t.Fatalf("matching port: %v", err)
+	}
+	if openedPath != "/dev/psp-a" {
+		t.Errorf("opened path = %q, want /dev/psp-a", openedPath)
+	}
+	_ = p.CloseDevice(ctx, "a")
 }
 
 func TestOpenProbeAndDTR(t *testing.T) {

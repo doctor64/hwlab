@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/faronov/hwlab/internal/serialio"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
 	"github.com/faronov/hwlab/pkg/pluginsdk"
 	"github.com/faronov/hwlab/plugins/psp/protocol"
@@ -149,10 +150,34 @@ func parseHosts(v string) ([]Entry, error) {
 		}
 		out = append(out, Entry{ID: name, Path: path, Baud: baud, Source: "env"})
 	}
+	var errs []string
 	if len(skipped) > 0 {
-		return out, fmt.Errorf("%s: invalid entries: %s", HostsEnv, strings.Join(skipped, "; "))
+		errs = append(errs, fmt.Sprintf("%s: invalid entries: %s", HostsEnv, strings.Join(skipped, "; ")))
+	}
+	if err := validateEntries(out); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if len(errs) > 0 {
+		return out, errors.New(strings.Join(errs, "; "))
 	}
 	return out, nil
+}
+
+// validateEntries refuses two configured supplies that name the same port:
+// selecting one must not be able to drive the other.
+func validateEntries(es []Entry) error {
+	for i := range es {
+		if es[i].Path == "" {
+			continue
+		}
+		for j := i + 1; j < len(es); j++ {
+			if es[j].Path != "" && serialio.SamePort(es[i].Path, es[j].Path) {
+				return fmt.Errorf("%s: entries %q and %q both use port %s; each supply needs a distinct port",
+					HostsEnv, es[i].ID, es[j].ID, es[i].Path)
+			}
+		}
+	}
+	return nil
 }
 
 func caps() []*pluginv1.Capability {
@@ -198,6 +223,9 @@ func (p *Plugin) ListDevices(context.Context) ([]*pluginv1.Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateEntries(es); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
 	out := make([]*pluginv1.Device, 0, len(es))
 	for _, e := range es {
 		transport := "serial"
@@ -224,6 +252,9 @@ func (p *Plugin) find(id string) (Entry, error) {
 	es, err := p.list()
 	if err != nil {
 		return Entry{}, status.Errorf(codes.Unavailable, "list configured PSP supplies: %v", err)
+	}
+	if err := validateEntries(es); err != nil {
+		return Entry{}, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	for _, e := range es {
 		if e.ID == id {
@@ -296,12 +327,18 @@ func parseOptions(base options, cfg map[string]any) (options, error) {
 		if !isStr || s == "" {
 			return o, fmt.Errorf("%s must be a non-empty string", k)
 		}
-		if cfgPath != "" && cfgPath != s {
-			return o, fmt.Errorf("path %q and port %q disagree", cfgPath, s)
+		if cfgPath != "" && !serialio.SamePort(cfgPath, s) {
+			return o, fmt.Errorf("path %q and port %q do not name the same port", cfgPath, s)
 		}
 		cfgPath = s
 	}
 	if cfgPath != "" {
+		if base.path == "" {
+			return o, fmt.Errorf("path/port %q does not match the selected device: it has no serial port", cfgPath)
+		}
+		if !serialio.SamePort(cfgPath, base.path) {
+			return o, fmt.Errorf("path/port %q does not match the selected device's port %q", cfgPath, base.path)
+		}
 		o.path = cfgPath
 	}
 	if v, ok := cfg["dtr"]; ok {

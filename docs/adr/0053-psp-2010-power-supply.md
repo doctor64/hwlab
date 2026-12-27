@@ -78,10 +78,16 @@ sending `L` to an unknown serial device can disturb it.
 - `HWLAB_PSP_HOSTS` lists supplies as comma-separated `name=port[@baud]`
   (default 2400, 8N1, no flow control), e.g. `psu=/dev/ttyUSB0`. Malformed
   entries are not silently dropped: parsing returns an error listing every
-  skipped entry while keeping valid entries for diagnostics.
+  skipped entry while keeping valid entries for diagnostics. Two entries that
+  name the same port (including symlinks/alias spellings via
+  `serialio.SamePort`) are refused, and the duplicate list is rejected by
+  `ListDevices`/`OpenDevice`/transient invokes.
 - `OpenDevice` accepts `path`/`port`, `baud`, `model` (`psp-2010` default,
   `psp-405`, `psp-603`), `timeout_ms`, `dtr` and `off_on_close` (default
-  false). Example config:
+  false). `path`/`port` may only repeat the selected entry's configured port
+  (`serialio.SamePort`); a different port is refused instead of switching
+  another supply, and fake entries have no serial port to override. Example
+  config:
   `{"port":"/dev/ttyUSB0","baud":2400,"model":"psp-2010","timeout_ms":2000,"dtr":true,"off_on_close":false}`.
   `dtr` is the explicit desired level of the DTR modem line: default true
   asserts it, false deasserts it (both call `SetDTR`); pseudo-terminal paths
