@@ -222,15 +222,27 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 	resI := mustInvoke(t, p, id, "set_current_limit", map[string]any{"ma": float64(ma)})
 	st := resI["status"].(map[string]any)
 	t.Logf("status after setpoints (coupling observed): %#v", st)
-	if got := hwFloat(t, st, "voltage_limit_v"); int(got) != vLimit {
-		t.Errorf("voltage_limit_v = %v, want %d", got, vLimit)
-	}
-	if got := hwFloat(t, st, "current_limit_a"); math.Abs(got-float64(ma)/1000) > 0.0011 {
-		t.Errorf("current_limit_a = %v, want %.3f after setting SI last", got, float64(ma)/1000)
-	}
 
 	before := hwStatus(t, p, id)
 	t.Logf("before KOE: raw=%v raw_flags=%v voltage_v=%v", before["raw"], before["raw_flags"], before["voltage_v"])
+	// SI can change the power limit after SP, so re-check every safe value
+	// from a fresh status query right before enabling the output.
+	var mismatches []string
+	if got := hwFloat(t, before, "voltage_v"); math.Abs(got-float64(mv)/1000) > 0.0005 {
+		mismatches = append(mismatches, fmt.Sprintf("voltage_v=%v, want %.3f", got, float64(mv)/1000))
+	}
+	if got := hwFloat(t, before, "voltage_limit_v"); int(got) != vLimit {
+		mismatches = append(mismatches, fmt.Sprintf("voltage_limit_v=%v, want %d", got, vLimit))
+	}
+	if got := hwFloat(t, before, "current_limit_a"); math.Abs(got-float64(ma)/1000) > 0.0011 {
+		mismatches = append(mismatches, fmt.Sprintf("current_limit_a=%v, want %.3f", got, float64(ma)/1000))
+	}
+	if got := hwFloat(t, before, "power_limit_w"); int(got) != w {
+		mismatches = append(mismatches, fmt.Sprintf("power_limit_w=%v, want %d", got, w))
+	}
+	if len(mismatches) > 0 {
+		t.Fatalf("refusing KOE: safe-cycle settings not confirmed (%s); status raw=%v", strings.Join(mismatches, "; "), before["raw"])
+	}
 	on := mustInvoke(t, p, id, "set_output", map[string]any{"on": true})
 	onst := on["status"].(map[string]any)
 	t.Logf("after KOE: %#v", onst)
