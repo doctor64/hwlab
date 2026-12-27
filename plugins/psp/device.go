@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/faronov/hwlab/internal/serialio"
@@ -127,7 +126,7 @@ type device struct {
 	desynced   bool
 	desyncFrom string
 
-	mu sync.Mutex // serialises commands and status exchanges
+	mu ctxLock // serialises commands and status exchanges
 }
 
 func isPtyPath(path string) bool {
@@ -204,14 +203,10 @@ func (d *device) status() (protocol.Status, error) {
 }
 
 func (d *device) statusCtx(ctx context.Context) (protocol.Status, error) {
-	if err := ctx.Err(); err != nil {
+	if err := d.mu.lock(ctx); err != nil {
 		return protocol.Status{}, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return protocol.Status{}, err
-	}
 	return d.statusLockedCtx(ctx)
 }
 
@@ -222,14 +217,10 @@ func (d *device) execute(command string) (protocol.Status, error) {
 }
 
 func (d *device) executeCtx(ctx context.Context, command string) (protocol.Status, error) {
-	if err := ctx.Err(); err != nil {
+	if err := d.mu.lock(ctx); err != nil {
 		return protocol.Status{}, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return protocol.Status{}, err
-	}
 	sent := false
 	if command != "" {
 		if err := d.writeLockedCtx(ctx, command); err != nil {
@@ -249,10 +240,9 @@ func (d *device) executeCtx(ctx context.Context, command string) (protocol.Statu
 // stale value (dropped/delayed command), it returns an error instead of the
 // old status as success.
 func (d *device) executeVerifiedCtx(ctx context.Context, command, target string, verify func(protocol.Status) bool) (protocol.Status, error) {
-	if err := ctx.Err(); err != nil {
+	if err := d.mu.lock(ctx); err != nil {
 		return protocol.Status{}, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
 	sent := false
 	var last protocol.Status
@@ -296,14 +286,10 @@ func (d *device) setOutput(on bool) (protocol.Status, error) {
 }
 
 func (d *device) setOutputCtx(ctx context.Context, on bool) (protocol.Status, error) {
-	if err := ctx.Err(); err != nil {
+	if err := d.mu.lock(ctx); err != nil {
 		return protocol.Status{}, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return protocol.Status{}, err
-	}
 	return d.setOutputLocked(ctx, on)
 }
 

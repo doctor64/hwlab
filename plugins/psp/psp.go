@@ -63,8 +63,41 @@ type Plugin struct {
 
 	mu    sync.Mutex
 	devs  map[string]*device
-	locks map[string]*sync.Mutex // per-device-id serialisation of Open/Close/Invoke
+	locks map[string]*ctxLock // per-device-id serialisation of Open/Close/Invoke
 }
+
+// ctxLock is a context-aware mutex. Its zero value is ready to use.
+type ctxLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *ctxLock) ready() {
+	l.once.Do(func() { l.ch = make(chan struct{}, 1) })
+}
+
+// lock waits for the lock or for ctx. It returns nil only while ctx is live.
+func (l *ctxLock) lock(ctx context.Context) error {
+	l.ready()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case l.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-l.ch
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Lock and Unlock implement sync.Locker for internal/background paths and
+// tests that do not have a context.
+func (l *ctxLock) Lock()   { _ = l.lock(context.Background()) }
+func (l *ctxLock) Unlock() { <-l.ch }
 
 type options struct {
 	model      string
@@ -92,20 +125,20 @@ func New() *Plugin {
 
 // NewWith injects enumeration and port opening (tests).
 func NewWith(l Lister, o Opener) *Plugin {
-	return &Plugin{list: l, open: o, devs: map[string]*device{}, locks: map[string]*sync.Mutex{}}
+	return &Plugin{list: l, open: o, devs: map[string]*device{}, locks: map[string]*ctxLock{}}
 }
 
-// idLock returns the mutex serialising operations for one configured device
-// id, including transient invoke leases that open and close the port.
-func (p *Plugin) idLock(id string) *sync.Mutex {
+// idLock returns the lock serialising operations for one configured device id,
+// including transient invoke leases that open and close the port.
+func (p *Plugin) idLock(id string) *ctxLock {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.locks == nil {
-		p.locks = map[string]*sync.Mutex{}
+		p.locks = map[string]*ctxLock{}
 	}
 	l := p.locks[id]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = &ctxLock{}
 		p.locks[id] = l
 	}
 	return l
@@ -421,11 +454,10 @@ func pluginError(err error) error {
 // OpenDevice implements pluginsdk.Plugin.
 func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) error {
 	l := p.idLock(id)
-	l.Lock()
-	defer l.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := l.lock(ctx); err != nil {
 		return status.FromContextError(err).Err()
 	}
+	defer l.Unlock()
 	e, err := p.find(id)
 	if err != nil {
 		return err
@@ -451,10 +483,23 @@ func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) 
 }
 
 // CloseDevice implements pluginsdk.Plugin.
-func (p *Plugin) CloseDevice(_ context.Context, id string) error {
+func (p *Plugin) CloseDevice(ctx context.Context, id string) error {
 	l := p.idLock(id)
-	l.Lock()
+	if err := l.lock(ctx); err != nil {
+		// Do not lose the close when the caller gives up waiting: finish it
+		// once the current operation on this id ends.
+		go func() {
+			l.Lock()
+			defer l.Unlock()
+			_ = p.closeDevice(id)
+		}()
+		return status.FromContextError(err).Err()
+	}
 	defer l.Unlock()
+	return p.closeDevice(id)
+}
+
+func (p *Plugin) closeDevice(id string) error {
 	p.mu.Lock()
 	d := p.devs[id]
 	delete(p.devs, id)
@@ -513,7 +558,9 @@ func (p *Plugin) Invoke(ctx context.Context, req *pluginv1.InvokeRequest) (*plug
 		args = map[string]any{}
 	}
 	l := p.idLock(req.GetDeviceId())
-	l.Lock()
+	if err := l.lock(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := ctx.Err(); err != nil {
 		l.Unlock()
 		return nil, status.FromContextError(err).Err()

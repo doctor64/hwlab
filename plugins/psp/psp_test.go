@@ -644,6 +644,7 @@ type scriptedPort struct {
 	closed  bool
 
 	maxRead       int   // if >0, Read returns at most this many bytes
+	maxWrite      int   // if >0, Write accepts at most this many bytes per call
 	closeCount    int   // Close calls
 	afterDrainErr error // Read error once tx is empty
 	setDTRFail    error // SetDTR error
@@ -665,6 +666,9 @@ func (s *scriptedPort) Write(p []byte) (int, error) {
 	}
 	if s.writeFail != nil {
 		return 0, s.writeFail
+	}
+	if s.maxWrite > 0 && len(p) > s.maxWrite {
+		p = p[:s.maxWrite]
 	}
 	for _, b := range p {
 		if b != '\r' {
@@ -2370,6 +2374,174 @@ func TestOpenReplacementClosesOldBeforeReturning(t *testing.T) {
 	}
 	if err := p.CloseDevice(ctx, "psu"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWriteAllShortWrites(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	sp := &scriptedPort{maxWrite: 1, reply: func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatalf("open with one-byte writes: %v", err)
+	}
+	res := mustInvoke(t, p, "psu", "status", nil)
+	if res["voltage_v"] != 5.0 {
+		t.Errorf("status after short writes = %#v", res)
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	sp.mu.Unlock()
+	if strings.Join(writes, "|") != "L|L" {
+		t.Errorf("writes = %v, want probe and status L reassembled across short writes", writes)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+}
+
+func TestWaitingOnLockHonorsContext(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	calls := 0
+	started := make(chan struct{})
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd != "L" {
+			return ""
+		}
+		calls++
+		if calls == 2 {
+			close(started)
+		}
+		if calls == 1 {
+			return good // probe
+		}
+		return "" // the first invoke waits until its timeout
+	}}
+	entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
+	opened := 0
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			opened++
+			return sp, nil
+		},
+	)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 600.0}); err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := p.Invoke(context.Background(), &pluginv1.InvokeRequest{
+			DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status",
+		})
+		firstDone <- err
+	}()
+	<-started
+
+	start := time.Now()
+	ctxTimeout, cancelTimeout := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelTimeout()
+	_, err := p.Invoke(ctxTimeout, &pluginv1.InvokeRequest{
+		DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status",
+	})
+	if status.Code(err) != codes.DeadlineExceeded || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("waiting invoke timeout err = %v after %s, want prompt DeadlineExceeded", err, time.Since(start))
+	}
+
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	start = time.Now()
+	_, err = p.Invoke(ctxCancel, &pluginv1.InvokeRequest{
+		DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status",
+	})
+	if status.Code(err) != codes.Canceled || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("waiting invoke cancel err = %v after %s, want prompt Canceled", err, time.Since(start))
+	}
+
+	openCtx, cancelOpen := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelOpen()
+	start = time.Now()
+	err = p.OpenDevice(openCtx, "psu", nil)
+	if status.Code(err) != codes.DeadlineExceeded || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("waiting OpenDevice timeout err = %v after %s, want prompt DeadlineExceeded", err, time.Since(start))
+	}
+	if opened != 1 {
+		t.Errorf("opener calls = %d, want 1 (canceled wait must not open)", opened)
+	}
+
+	if err := <-firstDone; err == nil {
+		t.Error("first invoke unexpectedly succeeded")
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	sp.mu.Unlock()
+	if strings.Join(writes, "|") != "L|L" {
+		t.Errorf("writes = %v, want only probe and first invoke L", writes)
+	}
+	_ = p.CloseDevice(context.Background(), "psu")
+}
+
+func TestDeviceLockWaitHonorsContext(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}}
+	d := &device{port: sp, timeout: time.Second}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := d.statusCtx(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("device lock wait err = %v after %s, want prompt DeadlineExceeded", err, time.Since(start))
+	}
+	sp.mu.Lock()
+	writes := len(sp.writes)
+	sp.mu.Unlock()
+	if writes != 0 {
+		t.Errorf("writes while waiting for device lock = %d, want 0", writes)
+	}
+}
+
+func TestCloseWaitingOnLockHonorsContextAndStillCloses(t *testing.T) {
+	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return good
+		}
+		return ""
+	}}
+	p := pluginWithPort(sp)
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	l := p.idLock("psu")
+	l.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := p.CloseDevice(ctx, "psu")
+	if status.Code(err) != codes.DeadlineExceeded || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("close wait err = %v after %s, want prompt DeadlineExceeded", err, time.Since(start))
+	}
+	l.Unlock()
+	deadline := time.Now().Add(time.Second)
+	for {
+		sp.mu.Lock()
+		closed := sp.closed
+		sp.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("device was not closed after the lock was released")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

@@ -147,10 +147,13 @@ strictly parseable `L` reply.
   honor the call context: canceled calls report gRPC `Canceled`, earlier
   context deadlines cap the command-response timeout and report
   `DeadlineExceeded`, and serial reads are split into short slices while a
-  context can be canceled so a stalled reply stops promptly. Context
-  cancellation releases the device lock without desynchronising later calls.
-  `CloseDevice`/`off_on_close` keep a bounded background timeout so turning the
-  output off is not skipped just because the caller canceled.
+  context can be canceled so a stalled reply stops promptly. Waiting for the
+  per-device-id lock or the device command lock is context-aware: a canceled
+  waiter reports `Canceled`/`DeadlineExceeded` promptly and never runs its
+  command later; a command already in progress releases its lock without
+  desynchronising later calls. `CloseDevice`/`off_on_close` keep a bounded
+  background timeout so turning the output off is not skipped just because the
+  caller canceled.
 - One command/status exchange at a time per device; input flushed before each
   write. After an abandoned exchange (timeout, cancellation, read error or
   malformed terminator), the link is marked out of step and the next command
