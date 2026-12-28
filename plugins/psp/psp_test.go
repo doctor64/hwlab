@@ -1407,6 +1407,60 @@ func TestUnknownOutcomeMarkerOnlyAfterSent(t *testing.T) {
 	})
 }
 
+func TestFailedResyncQueryIsNotASentCommand(t *testing.T) {
+	// The link is out of step after a lost status reply, and the read-only
+	// resync query B then fails after part of it was written. The command
+	// that was about to go out was never attempted, so the caller must get a
+	// plain retryable error, not an unknown outcome, and no KOE rollback.
+	const good = "V05.00A0.000W000.0U20I0.10P002F000010\r\n"
+	for _, tc := range []struct {
+		method string
+		args   map[string]any
+	}{
+		{"set_output", map[string]any{"on": true}},
+		{"set_voltage_limit", map[string]any{"v": 10.0}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			calls := 0
+			sp := &scriptedPort{reply: func(cmd string) string {
+				if cmd != "L" {
+					return ""
+				}
+				calls++
+				if calls == 1 {
+					return good // probe
+				}
+				return "" // the status reply is lost: link out of step
+			}, writeFailOn: func(cmd string) (int, error) {
+				if cmd == "B" {
+					return 1, errors.New("partial write boom")
+				}
+				return 0, nil
+			}}
+			p := pluginWithPort(sp)
+			if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+			if _, err := invoke(t, p, "psu", "status", nil); err == nil {
+				t.Fatal("status with a lost reply succeeded")
+			}
+			_, err := invoke(t, p, "psu", tc.method, tc.args)
+			if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "out of step") ||
+				strings.Contains(err.Error(), ResultUnknown) || strings.Contains(err.Error(), "MAY STILL BE ON") ||
+				strings.Contains(err.Error(), "switched off") {
+				t.Errorf("%s err = %v, want plain Unavailable out of step without %s or rollback", tc.method, err, ResultUnknown)
+			}
+			sp.mu.Lock()
+			writes := append([]string(nil), sp.writes...)
+			sp.mu.Unlock()
+			if strings.Join(writes, "|") != "L|L" {
+				t.Errorf("writes = %v, want only probe and lost L: no command after the failed resync", writes)
+			}
+		})
+	}
+}
+
 func TestInvokePortErrorsAndRecovery(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	sp := &scriptedPort{reply: func(cmd string) string {

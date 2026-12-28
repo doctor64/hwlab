@@ -477,6 +477,14 @@ func (d *device) resyncLocked(ctx context.Context) error {
 	}
 	command, accept := d.resyncQuery()
 	if _, err := d.rawExchangeLocked(ctx, command, accept); err != nil {
+		// The resync query is read-only: bytes of it on the wire say nothing
+		// about the command that was about to be written, so drop the
+		// writeError and keep only its cause. Otherwise a half-written B
+		// would be reported as a sent KOE or setpoint (result unknown).
+		var we *writeError
+		if errors.As(err, &we) {
+			err = we.err
+		}
 		return fmt.Errorf("serial link out of step after an abandoned reply; resynchronization failed: %w", err)
 	}
 	d.desynced = false

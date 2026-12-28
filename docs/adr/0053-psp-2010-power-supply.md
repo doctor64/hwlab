@@ -191,7 +191,8 @@ strictly parseable `L` reply.
   during confirmation, and stale verification) carry the `SENT_RESULT_UNKNOWN`
   marker so the core reports `UNKNOWN_OUTCOME` rather than a retryable
   failure. Failures before any bytes are sent (validation, preflight reads,
-  zero-byte writes, canceled context) remain ordinary retryable errors.
+  zero-byte writes, canceled context, and a failed read-only resync query,
+  even one written halfway) remain ordinary retryable errors.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port
