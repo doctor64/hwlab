@@ -81,7 +81,7 @@ compatibility with the 10 mV two-decimal `SV` wire format is not verified on a
 ### Discovery and connection
 
 Serial ports are never probed unless configured, matching `scpi`/`modbus`:
-sending `L` to an unknown serial device can disturb it.
+sending `B`/`L` to an unknown serial device can disturb it.
 
 - `HWLAB_PSP_HOSTS` lists supplies as comma-separated
   `name=port[@baud]` or `name=port[@baud],model` entries (default baud
@@ -173,7 +173,11 @@ strictly parseable `L` reply.
   first resynchronises with a distinct read-only query (`B`, or `Q` after a
   failed `B`) while discarding late or partial `L` lines; if resynchronisation
   fails, the next command is refused with `serial link out of step` instead of
-  pairing a stale reply with a new request. `KOD` is the exception: it has no
+  pairing a stale reply with a new request. Every open starts out of step, so
+  its probe resynchronises with `B` (`Q` if `B` fails) before it sends `L`: a
+  late reply to an exchange that an earlier session abandoned (a transient
+  invoke lease, a failed open probe, another process) is discarded instead of
+  being taken for the probe's answer. `KOD` is the exception: it has no
   reply and repeating it is harmless, so `set_output off`, the failed-`KOE`
   rollback and `off_on_close` send it even on an out-of-step link, and only
   the status query that verifies the off state resynchronises. A silent supply
@@ -231,9 +235,11 @@ strictly parseable `L` reply.
   that the output was switched off, otherwise the error says `MAY STILL BE ON`.
   A call that still cannot confirm the requested state returns an error
   instead of reporting success.
-- The read-only `L` probe at open retries up to 3 times: the first probe after
-  a fresh adapter open once had a corrupted leading field while immediate
-  retries were clean.
+- The read-only probe at open (resync `B`, then `L`) retries up to 3 times:
+  the first reply after a fresh adapter open once had a corrupted leading
+  field while immediate retries were clean. That first reply is now the `B`
+  answer; a corrupted one is not accepted, so it costs one reply timeout
+  before the retry.
 - Editing voltage limit, current limit or power limit auto-adjusts the coupled
   power/current limit (hardware confirmed `SU` and `SI` adjust `P`; `SP`
   adjusts `I`). Setters return the post-command `L` snapshot; callers must not
@@ -291,17 +297,23 @@ rebuilt plugin was rerun through the non-interactive hardware suite
 `LatencyDistribution`, `LimitCouplingMatrix`, `BoundarySetpoints`,
 `DTRDependency`, `OffsetRemote`, `ResponseFormat`, `9600Baud`; 93.2 s) and all
 passed, covering the current readback-verified setters, DTR-at-open
-(asserted), `off_on_close`, safe-cycle pre-KOE checks and status paths. The
-interactive EEP power-cycle, unplug/replug and format-switch probes remain from
-the earlier revision; failure-path hardening (`SENT_RESULT_UNKNOWN` /
+(asserted), `off_on_close`, safe-cycle pre-KOE checks and status paths. On
+2026-12-28 the same unit, now on `/dev/ttyUSB1`, passed the read-only run, the
+non-interactive suite again (status exchange 278–303 ms) and the interactive
+EEP power-cycle probe: with `V04.00 U08 I0.30 P002` saved by `EEP` and
+`V02.50 U06 I0.15 P001` set live, the unit came back after power-on with the
+live values, the fourth power cycle to retain post-EEP live settings rather
+than recall the saved ones. `EEP` was then rerun to save the safe settings.
+The interactive unplug/replug and format-switch probes remain from the earlier
+revision; failure-path hardening (`SENT_RESULT_UNKNOWN` /
 `UNKNOWN_OUTCOME`, KOE rollback, successful late-reply resync), entry
 model/port validation, PrepareConfig confirmation through the core, canceled
 lock waits, second-open refusal and persistent fake state are unit/fake/pty
 tested only. PSP-405/603, 9600 baud, EEP recall/persistence semantics,
 external-meter verification of output/offset voltage, and readback capture
 remain unverified. The unit was left with output off, restored to 5 V / 5 V
-limit / 100 mA / 1 W, offsets at the pre-run `B110/D50` (`Q` disabled), in A
-format and remote mode.
+limit / 100 mA / 1 W (the same values saved by `EEP`), offsets at the pre-run
+`B110/D50` (`Q` disabled), in A format and remote mode.
 
 ## Deferred and consequences
 

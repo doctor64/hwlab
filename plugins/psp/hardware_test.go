@@ -149,9 +149,9 @@ func hwFloat(t *testing.T, m map[string]any, key string) float64 {
 	return v
 }
 
-// TestHardwarePSPStatusOnly probes and reads status. It sends only L queries
-// (apart from the remote-mode lock that any serial command causes) and never
-// changes the output or setpoints.
+// TestHardwarePSPStatusOnly probes and reads status. It sends only read-only
+// queries (the open's B resync and L; apart from the remote-mode lock that any
+// serial command causes) and never changes the output or setpoints.
 func TestHardwarePSPStatusOnly(t *testing.T) {
 	ctx := context.Background()
 	p, id, cfg := hwDevice(t)
@@ -613,7 +613,7 @@ func TestHardwarePSPEEP(t *testing.T) {
 		t.Errorf("unexpected state after EEP: %+v", st)
 	}
 	hwExpectFloat(t, "post-EEP current_limit_a", st.CurrentLimitA, 0.1, 0.001)
-	t.Log("EEP accepted; two manual power cycles retained post-EEP live settings instead of the saved values, so recall is not demonstrated")
+	t.Log("EEP accepted; four power cycles (the latest on 2026-12-28 through TestHardwarePSPEEPPowerCycleProbe) retained post-EEP live settings instead of the saved values, so recall is not demonstrated")
 }
 
 func hwRestoreSafe(t *testing.T, d *device) {

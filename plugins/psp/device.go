@@ -190,6 +190,12 @@ func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) 
 		rating:     opts.profile,
 		timeout:    opts.timeout,
 		offOnClose: opts.offOnClose,
+		// A late reply to an exchange that an earlier session abandoned (a
+		// transient invoke lease, a failed open probe, another process) can
+		// still arrive on this link. Start out of step, so the probe
+		// resynchronises with B (Q if B fails) and discards such lines
+		// before it sends L.
+		desynced: true,
 	}
 	var probeErr error
 	for attempt := 0; attempt < probeAttempts; attempt++ {

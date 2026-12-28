@@ -816,6 +816,12 @@ type scriptedPort struct {
 	// writeFailOn can fail one command after consuming n bytes, for partial
 	// and zero-byte write tests.
 	writeFailOn func(cmd string) (int, error)
+	// Every open resynchronises with B before its probe L, so a B that the
+	// reply function leaves silent gets "B100". quietB limits that default
+	// to the first B (the open's resync), for tests about an unanswered
+	// resync query later on.
+	quietB bool
+	bs     int // B commands written
 }
 
 func (s *scriptedPort) Write(p []byte) (int, error) {
@@ -843,11 +849,17 @@ func (s *scriptedPort) Write(p []byte) (int, error) {
 			}
 		}
 		s.writes = append(s.writes, cmd)
+		r := ""
 		if s.reply != nil {
-			if r := s.reply(cmd); r != "" {
-				s.tx = append(s.tx, r...)
+			r = s.reply(cmd)
+		}
+		if cmd == "B" {
+			s.bs++
+			if r == "" && (!s.quietB || s.bs == 1) {
+				r = "B100\r\n"
 			}
 		}
+		s.tx = append(s.tx, r...)
 		if s.afterWrite != nil {
 			s.afterWrite(cmd)
 		}
@@ -994,7 +1006,7 @@ func TestCommandsWritten(t *testing.T) {
 	got := append([]string(nil), sp.writes...)
 	sp.mu.Unlock()
 	want := []string{
-		"L", // probe
+		"B", "L", // open: resync, probe
 		"L", // set_voltage preflight (output off, setpoint <= voltage limit)
 		"SV 03.30", "L",
 		"SU 12", "L",
@@ -1165,13 +1177,23 @@ func TestProbeFailureCleansUpPort(t *testing.T) {
 		"dtr error": {
 			setup: func(sp *scriptedPort) { sp.setDTRFail = errors.New("no dtr") }, timeout: 100, writes: 0,
 		},
+		// The open resynchronises once; a malformed L reply is consumed in
+		// full, so the link stays in step and later attempts send only L,
+		// while every timed-out L leaves it out of step and costs another B.
 		"malformed reply": {
-			setup:   func(sp *scriptedPort) { sp.reply = func(string) string { return "GARBAGE\r\n" } },
-			timeout: 100, writes: probeAttempts,
+			setup: func(sp *scriptedPort) {
+				sp.reply = func(cmd string) string {
+					if cmd == "B" {
+						return ""
+					}
+					return "GARBAGE\r\n"
+				}
+			},
+			timeout: 100, writes: 1 + probeAttempts,
 		},
 		"timeout": {
 			setup:   func(sp *scriptedPort) { sp.reply = func(string) string { return "" } },
-			timeout: 10, writes: probeAttempts,
+			timeout: 10, writes: 2 * probeAttempts,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1381,8 +1403,8 @@ func TestUnknownOutcomeMarkerOnlyAfterSent(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|L" {
-			t.Errorf("writes = %v, want probe and preflight L only", writes)
+		if strings.Join(writes, "|") != "B|L|L" {
+			t.Errorf("writes = %v, want open resync, probe and preflight L only", writes)
 		}
 	})
 
@@ -1439,7 +1461,7 @@ func TestFailedResyncQueryIsNotASentCommand(t *testing.T) {
 		{"set_voltage_limit", map[string]any{"v": 10.0}},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			calls := 0
+			calls, bs := 0, 0
 			sp := &scriptedPort{reply: func(cmd string) string {
 				if cmd != "L" {
 					return ""
@@ -1451,7 +1473,9 @@ func TestFailedResyncQueryIsNotASentCommand(t *testing.T) {
 				return "" // the status reply is lost: link out of step
 			}, writeFailOn: func(cmd string) (int, error) {
 				if cmd == "B" {
-					return 1, errors.New("partial write boom")
+					if bs++; bs > 1 { // the open's resync goes through
+						return 1, errors.New("partial write boom")
+					}
 				}
 				return 0, nil
 			}}
@@ -1472,8 +1496,8 @@ func TestFailedResyncQueryIsNotASentCommand(t *testing.T) {
 			sp.mu.Lock()
 			writes := append([]string(nil), sp.writes...)
 			sp.mu.Unlock()
-			if strings.Join(writes, "|") != "L|L" {
-				t.Errorf("writes = %v, want only probe and lost L: no command after the failed resync", writes)
+			if strings.Join(writes, "|") != "B|L|L" {
+				t.Errorf("writes = %v, want only open resync, probe and lost L: no command after the failed resync", writes)
 			}
 		})
 	}
@@ -1705,8 +1729,8 @@ func TestAbandonedExchangeResync(t *testing.T) {
 			sp.mu.Lock()
 			writes := append([]string(nil), sp.writes...)
 			sp.mu.Unlock()
-			if strings.Join(writes, "|") != "L|L|B|L" {
-				t.Errorf("writes = %v, want probe L, timed-out L, resync B, fresh L", writes)
+			if strings.Join(writes, "|") != "B|L|L|B|L" {
+				t.Errorf("writes = %v, want open resync, probe L, timed-out L, resync B, fresh L", writes)
 			}
 		})
 	}
@@ -1720,8 +1744,8 @@ func TestAbandonedExchangeResync(t *testing.T) {
 					return oldStatus
 				}
 			}
-			return "" // no B resync reply and no further L
-		}}
+			return "" // no B resync reply after the open's, and no further L
+		}, quietB: true}
 		p := pluginWithPort(sp)
 		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 30.0}); err != nil {
 			t.Fatal(err)
@@ -1736,8 +1760,8 @@ func TestAbandonedExchangeResync(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|L|B" {
-			t.Errorf("writes = %v, want probe L, timed-out L, resync B only (no next L)", writes)
+		if strings.Join(writes, "|") != "B|L|L|B" {
+			t.Errorf("writes = %v, want open resync, probe L, timed-out L, resync B only (no next L)", writes)
 		}
 		_ = p.CloseDevice(context.Background(), "psu")
 	})
@@ -1760,7 +1784,7 @@ func TestAbandonedExchangeResync(t *testing.T) {
 				}
 			}
 			return ""
-		}}
+		}, quietB: true}
 		p := pluginWithPort(sp)
 		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 30.0}); err != nil {
 			t.Fatal(err)
@@ -1778,8 +1802,8 @@ func TestAbandonedExchangeResync(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|L|B|Q|L" {
-			t.Errorf("writes = %v, want probe L, timed-out L, failed B, Q resync, fresh L", writes)
+		if strings.Join(writes, "|") != "B|L|L|B|Q|L" {
+			t.Errorf("writes = %v, want open resync, probe L, timed-out L, failed B, Q resync, fresh L", writes)
 		}
 		_ = p.CloseDevice(context.Background(), "psu")
 	})
@@ -2134,8 +2158,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|KOE|L|KOD|B|L" {
-			t.Errorf("writes = %v, want probe, KOE, lost L, rollback KOD, resync B, off L", writes)
+		if strings.Join(writes, "|") != "B|L|KOE|L|KOD|B|L" {
+			t.Errorf("writes = %v, want open resync, probe, KOE, lost L, rollback KOD, resync B, off L", writes)
 		}
 	})
 
@@ -2169,8 +2193,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|KOE|KOD|L" {
-			t.Errorf("writes = %v, want probe, KOE, background KOD, off L", writes)
+		if strings.Join(writes, "|") != "B|L|KOE|KOD|L" {
+			t.Errorf("writes = %v, want open resync, probe, KOE, background KOD, off L", writes)
 		}
 	})
 
@@ -2202,7 +2226,7 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if len(writes) < 6 || writes[1] != "KOE" || writes[3] != "KOD" || writes[4] != "B" {
+		if len(writes) < 7 || writes[2] != "KOE" || writes[4] != "KOD" || writes[5] != "B" {
 			t.Errorf("writes = %v, want KOE, lost L, rollback KOD, then resync B", writes)
 		}
 	})
@@ -2223,7 +2247,7 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 				return statusLine(false) // probe
 			}
 			return ""
-		}}
+		}, quietB: true}
 		p := pluginWithPort(sp)
 		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
 			t.Fatal(err)
@@ -2237,8 +2261,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if len(writes) < 4 || strings.Join(writes[:4], "|") != "L|KOE|L|KOD" {
-			t.Errorf("writes = %v, want probe, KOE, lost L, then rollback KOD before any resync", writes)
+		if len(writes) < 5 || strings.Join(writes[:5], "|") != "B|L|KOE|L|KOD" {
+			t.Errorf("writes = %v, want open resync, probe, KOE, lost L, then rollback KOD before any resync", writes)
 		}
 	})
 
@@ -2267,8 +2291,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L" {
-			t.Errorf("writes = %v, want only the probe L", writes)
+		if strings.Join(writes, "|") != "B|L" {
+			t.Errorf("writes = %v, want only the open resync and probe L", writes)
 		}
 	})
 
@@ -2297,8 +2321,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|KOD|L" {
-			t.Errorf("writes = %v, want probe, rollback KOD, off L", writes)
+		if strings.Join(writes, "|") != "B|L|KOD|L" {
+			t.Errorf("writes = %v, want open resync, probe, rollback KOD, off L", writes)
 		}
 	})
 }
@@ -2344,7 +2368,7 @@ func TestSetOutputClearsResidualOffBeforeRetryKOE(t *testing.T) {
 	sp.mu.Lock()
 	writes := append([]string(nil), sp.writes...)
 	sp.mu.Unlock()
-	want := []string{"L", "KOE", "L", "KOD", "L", "KOE", "L"}
+	want := []string{"B", "L", "KOE", "L", "KOD", "L", "KOE", "L"}
 	if strings.Join(writes, "|") != strings.Join(want, "|") {
 		t.Errorf("writes = %v, want %v", writes, want)
 	}
@@ -2397,7 +2421,7 @@ func TestOffOnCloseVerifiesOutputOffAndClearsResidual(t *testing.T) {
 	writes := append([]string(nil), sp.writes...)
 	closes := sp.closeCount
 	sp.mu.Unlock()
-	want := []string{"L", "KOD", "L", "KOD", "L"}
+	want := []string{"B", "L", "KOD", "L", "KOD", "L"}
 	if strings.Join(writes, "|") != strings.Join(want, "|") {
 		t.Errorf("writes = %v, want %v", writes, want)
 	}
@@ -2449,7 +2473,7 @@ func TestOffOnCloseSendsKODOnOutOfStepLink(t *testing.T) {
 			return ""
 		}
 		return "V05.00A0.000W000.0U20I10.00P200F100010\r\n"
-	}}
+	}, quietB: true}
 	p := pluginWithPort(sp)
 	ctx := context.Background()
 	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 40.0, "off_on_close": true}); err != nil {
@@ -2467,8 +2491,8 @@ func TestOffOnCloseSendsKODOnOutOfStepLink(t *testing.T) {
 	writes := append([]string(nil), sp.writes...)
 	closes := sp.closeCount
 	sp.mu.Unlock()
-	if len(writes) < 3 || strings.Join(writes[:3], "|") != "L|L|KOD" {
-		t.Errorf("writes = %v, want probe, lost L, then KOD before any resync", writes)
+	if len(writes) < 4 || strings.Join(writes[:4], "|") != "B|L|L|KOD" {
+		t.Errorf("writes = %v, want open resync, probe, lost L, then KOD before any resync", writes)
 	}
 	if closes != 1 {
 		t.Errorf("close count = %d, want 1", closes)
@@ -2663,8 +2687,8 @@ func TestSecondOpenDoesNotCloseOpenDevice(t *testing.T) {
 	if oldClosed {
 		t.Error("second open closed the first device")
 	}
-	if strings.Join(oldWrites, "|") != "L" {
-		t.Errorf("old device writes = %v, want only probe L (no replacement close/KOD)", oldWrites)
+	if strings.Join(oldWrites, "|") != "B|L" {
+		t.Errorf("old device writes = %v, want only open resync and probe L (no replacement close/KOD)", oldWrites)
 	}
 	if _, err := invoke(t, p, "psu", "status", nil); err != nil {
 		t.Fatalf("status on original device: %v", err)
@@ -2692,8 +2716,8 @@ func TestSecondOpenDoesNotCloseOpenDevice(t *testing.T) {
 	newPort.mu.Lock()
 	newWrites := append([]string(nil), newPort.writes...)
 	newPort.mu.Unlock()
-	if strings.Join(newWrites, "|") != "L" {
-		t.Errorf("new device writes = %v, want only probe L", newWrites)
+	if strings.Join(newWrites, "|") != "B|L" {
+		t.Errorf("new device writes = %v, want only open resync and probe L", newWrites)
 	}
 	if err := p.CloseDevice(ctx, "psu"); err != nil {
 		t.Fatal(err)
@@ -2719,8 +2743,8 @@ func TestWriteAllShortWrites(t *testing.T) {
 	sp.mu.Lock()
 	writes := append([]string(nil), sp.writes...)
 	sp.mu.Unlock()
-	if strings.Join(writes, "|") != "L|L" {
-		t.Errorf("writes = %v, want probe and status L reassembled across short writes", writes)
+	if strings.Join(writes, "|") != "B|L|L" {
+		t.Errorf("writes = %v, want open resync, probe and status L reassembled across short writes", writes)
 	}
 	_ = p.CloseDevice(context.Background(), "psu")
 }
@@ -2800,8 +2824,8 @@ func TestWaitingOnLockHonorsContext(t *testing.T) {
 	sp.mu.Lock()
 	writes := append([]string(nil), sp.writes...)
 	sp.mu.Unlock()
-	if strings.Join(writes, "|") != "L|L" {
-		t.Errorf("writes = %v, want only probe and first invoke L", writes)
+	if strings.Join(writes, "|") != "B|L|L" {
+		t.Errorf("writes = %v, want only open resync, probe and first invoke L", writes)
 	}
 	_ = p.CloseDevice(context.Background(), "psu")
 }
@@ -3167,6 +3191,113 @@ func TestInvokeCancelInterruptsSlowRead(t *testing.T) {
 	_ = p.CloseDevice(context.Background(), "psu")
 }
 
+func TestNextSessionResyncsAfterAbandonedExchange(t *testing.T) {
+	// Every transient invoke opens a new session on the same serial link.
+	// When an earlier session abandoned an exchange, its late L reply can
+	// still arrive, so the next session must resynchronise before its first
+	// L instead of starting as if the link were clean.
+	const (
+		oldStatus = "V12.00A0.000W000.0U20I0.10P002F000010\r\n"
+		newStatus = "V03.30A0.000W000.0U20I0.10P001F000010\r\n"
+	)
+	setup := func(t *testing.T, lose func(l int) bool) (*Plugin, *scriptedPort, *int) {
+		t.Helper()
+		ls := 0
+		staleDue := false
+		sp := &scriptedPort{}
+		sp.reply = func(cmd string) string {
+			stale := ""
+			if staleDue {
+				staleDue = false
+				stale = oldStatus // the abandoned L reply arrives late
+			}
+			switch cmd {
+			case "B":
+				return stale + "B100\r\n"
+			case "L":
+				ls++
+				if lose(ls) {
+					staleDue = true
+					return ""
+				}
+				if ls == 1 {
+					return stale + oldStatus
+				}
+				return stale + newStatus
+			}
+			return stale
+		}
+		entry := Entry{ID: "psu", Path: "/dev/fake", Baud: 2400, Source: "env"}
+		p := NewWith(
+			func() ([]Entry, error) { return []Entry{entry}, nil },
+			func(Entry, string, int) (Port, error) {
+				sp.mu.Lock()
+				sp.closed = false
+				sp.mu.Unlock()
+				return sp, nil
+			},
+		)
+		return p, sp, &ls
+	}
+	statusCall := func(p *Plugin, timeout time.Duration) (*pluginv1.InvokeResponse, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return p.Invoke(ctx, &pluginv1.InvokeRequest{DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "status"})
+	}
+	writesFrom := func(sp *scriptedPort, n int) []string {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		return append([]string(nil), sp.writes[n:]...)
+	}
+	checkFresh := func(t *testing.T, resp *pluginv1.InvokeResponse, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("next session status: %v", err)
+		}
+		if v := resp.GetResult().AsMap()["voltage_v"]; v != 3.3 {
+			t.Errorf("next session voltage_v = %v, want 3.3 (the stale 12 V reply was used)", v)
+		}
+	}
+
+	t.Run("after a transient status lost its reply", func(t *testing.T) {
+		p, sp, _ := setup(t, func(l int) bool { return l == 2 }) // the status L, after the probe
+		if _, err := statusCall(p, 150*time.Millisecond); status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("first status err = %v, want DeadlineExceeded", err)
+		}
+		n := len(writesFrom(sp, 0))
+		resp, err := statusCall(p, 5*time.Second)
+		checkFresh(t, resp, err)
+		if got := strings.Join(writesFrom(sp, n), "|"); got != "B|L|L" {
+			t.Errorf("next session writes = %s, want resync B before the probe L", got)
+		}
+	})
+
+	t.Run("after an open whose probe lost its reply", func(t *testing.T) {
+		p, sp, _ := setup(t, func(l int) bool { return l == 1 }) // the probe L
+		if _, err := statusCall(p, 100*time.Millisecond); status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("first status err = %v, want DeadlineExceeded", err)
+		}
+		n := len(writesFrom(sp, 0))
+		resp, err := statusCall(p, 5*time.Second)
+		checkFresh(t, resp, err)
+		if got := writesFrom(sp, n); len(got) == 0 || got[0] != "B" {
+			t.Errorf("next session writes = %v, want resync B first", got)
+		}
+	})
+
+	t.Run("every session resynchronises, a clean link too", func(t *testing.T) {
+		p, sp, _ := setup(t, func(int) bool { return false })
+		for i := 0; i < 2; i++ {
+			if _, err := statusCall(p, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := strings.Join(writesFrom(sp, 0), "|"); got != "B|L|L|B|L|L" {
+			t.Errorf("writes = %s, want resync B, probe L and status L per session", got)
+		}
+	})
+}
+
 func TestTransientLeaseHonorsContextDeadline(t *testing.T) {
 	opened := 0
 	var sp *scriptedPort
@@ -3517,8 +3648,8 @@ func TestSetpointVerificationRetriesAndFails(t *testing.T) {
 	sp.mu.Lock()
 	writes := append([]string(nil), sp.writes...)
 	sp.mu.Unlock()
-	if strings.Join(writes, "|") != "L|SU 12|L|L" {
-		t.Errorf("writes = %v, want probe, SU 12, stale L, fresh L", writes)
+	if strings.Join(writes, "|") != "B|L|SU 12|L|L" {
+		t.Errorf("writes = %v, want open resync, probe, SU 12, stale L, fresh L", writes)
 	}
 	_ = p.CloseDevice(context.Background(), "psu")
 

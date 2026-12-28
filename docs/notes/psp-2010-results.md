@@ -1,9 +1,63 @@
-# GW Instek PSP-2010 hardware results — 2026-12-25 to 2026-12-27
+# GW Instek PSP-2010 hardware results — 2026-12-25 to 2026-12-28
 
 One PSP unit was exercised over a Prolific USB-RS232 adapter on `/dev/ttyUSB0`
-(DTR asserted at 2400 8N1). The protocol has no model/ID query, so the model is
+(on `/dev/ttyUSB1` on 2026-12-28; DTR asserted at 2400 8N1). The protocol has no model/ID query, so the model is
 the bench PSP-2010 identified by the operator; serial numbers and host/kernel
 details are not recorded here.
+
+## Rerun on `/dev/ttyUSB1` (2026-12-28)
+
+The hardware tests were run from the working tree (commit `b026b7f` plus
+uncommitted changes, including the `B` resync before the open's `L` probe), in
+four steps:
+
+```sh
+# 1. read-only
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB1 HWLAB_PSP_MODEL=psp-2010 \
+  go test -count=1 -tags=hardware ./plugins/psp -run Hardware -v
+
+# 2. non-interactive suite with output tests
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB1 HWLAB_PSP_MODEL=psp-2010 HWLAB_PSP_TEST_OUTPUT=1 \
+  go test -count=1 -tags=hardware ./plugins/psp -run Hardware -v
+
+# 3. EEP save (run again after step 4 to save safe settings)
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB1 HWLAB_PSP_MODEL=psp-2010 \
+HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_EEP=1 \
+  go test -count=1 -tags=hardware ./plugins/psp -run 'HardwarePSPEEP$' -v
+
+# 4. interactive EEP power-cycle probe
+HWLAB_PSP_HOSTS=psu=/dev/ttyUSB1 HWLAB_PSP_MODEL=psp-2010 \
+HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_POWER_CYCLE=1 \
+  go test -count=1 -tags=hardware ./plugins/psp -run HardwarePSPEEPPowerCycleProbe -v
+```
+
+- **Read-only run** (9.7 s): `StatusOnly`, `ResponseFormat` (A format,
+  `CR CR LF`) and `9600Baud` (no reply at 9600; 2400 recovered) passed, plus
+  the fake fidelity test; write tests skipped. Initial status
+  `V05.00A0.000W000.0U05I0.10P001F000010`.
+- **Output run** (90.0 s): all 10 non-interactive tests other than `EEP`
+  passed (`EEP` ran separately in step 3), plus the fake fidelity test. Status
+  exchange latency 278–303 ms over 8 queries; `KOE` visible after about 293
+  ms, `KOD` confirmed after the 780 ms settle plus a query; `KF` visible after
+  the 700 ms settle (977 ms with the query). The coupling matrix gave `SU 10`
+  → `U10 I0.10 P1`, `SI 5.00` → `I5.00 P50`, `SP 10` → `I1.00 P10`, `SU 5` →
+  `U5 P5`, `SP 1` → `I0.20 P1`, `SI 0.10` → `I0.10 P1`. Boundary setpoints:
+  `SV20.00`/`SV00.00` read back 20.00/0.00 V; `SI 0.005` → 0.01 A; `SIM` 9.99
+  A / 199 W; `SPM` 9.95 A / 199 W; `SP 200` unchanged; `SI 10.00` → 9.99 A /
+  200 W. DTR deasserted gave no reply within 500 ms and reassertion recovered.
+  Offsets `B110/D50` were verified and restored.
+- **EEP** (4.3 s): passed; readback after `EEP` was the safe
+  `V05.00/U05/I0.10/P001`, output off.
+- **EEP power-cycle probe** (45.4 s, interactive): saved
+  `V04.00/U08/I0.30/P002` with `EEP` (twice), changed live to
+  `V02.50/U06/I0.15/P001`, operator power cycle; the unit came back with
+  `V02.50A0.000W000.0U06I0.15P001F000010`, the live state. EEP recall not
+  demonstrated, for the fourth power cycle. The probe restored safe live
+  settings, and `EEP` (step 3) was then rerun so the saved settings are also
+  the safe `V05.00/U05/I0.10/P001`.
+
+Final state: output off, `V05.00/U05/I0.10/P001` live and saved by `EEP`, A
+format, remote mode, offsets `B110/D50` (`Q` disabled).
 
 ## Updated-plugin rerun (2026-12-27)
 
@@ -255,7 +309,8 @@ HWLAB_PSP_TEST_EEP=1 \
 - Exact `SIM`/`SPM`/`SP 200`/`SI 10.00` rated maxima (observed 9.95–9.99 A,
   199–200 W; returned status is authoritative) and full 10 A operation.
 - Readback capture (deferred; control-only MVP) and measurement accuracy.
-- `EEP` recall semantics: two power cycles retained post-`EEP` live settings;
+- `EEP` recall semantics: four power cycles (two manual and two probe runs,
+  the latest on 2026-12-28) retained post-`EEP` live settings;
   whether NVRAM writes/readback are implemented on this firmware is unresolved.
 - The recorded 2026-12-25 hardware suite predates the later review-hardening
   changes. The 2026-12-27 updated-plugin rerun exercised the current
@@ -264,6 +319,7 @@ HWLAB_PSP_TEST_EEP=1 \
   (`SENT_RESULT_UNKNOWN`/`UNKNOWN_OUTCOME`, KOE rollback, successful
   late-reply resync), entry model/port validation, PrepareConfig/config
   confirmation through the core, canceled lock waits, second-open refusal,
-  persistent fake state, and the interactive probes were not rerun on hardware
-  with the updated plugin (the follow-up 2026-12-26 `set_voltage` probe above
+  persistent fake state, and the interactive unplug/replug and format-switch
+  probes were not rerun on hardware with the updated plugin (the EEP
+  power-cycle probe was rerun on 2026-12-28) (the follow-up 2026-12-26 `set_voltage` probe above
   covers that readback logic).
