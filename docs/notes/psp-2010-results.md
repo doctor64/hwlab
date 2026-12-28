@@ -59,6 +59,12 @@ HWLAB_PSP_TEST_OUTPUT=1 HWLAB_PSP_TEST_POWER_CYCLE=1 \
 Final state: output off, `V05.00/U05/I0.10/P001` live and saved by `EEP`, A
 format, remote mode, offsets `B110/D50` (`Q` disabled).
 
+Later the same day, after `set_voltage` began refusing a request equal to the
+limit while the off-state readback already shows the limit,
+`TestHardwarePSPSafeCycle` was rerun alone (11.0 s, passed). Starting from
+`V05.00/U05`, it set the voltage under a 6 V limit, lowered the limit to 5 V,
+and switched the output on and off; the state stayed as above.
+
 ## Updated-plugin rerun (2026-12-27)
 
 After the review-hardening changes, `bin/hwlab-plugin-psp` was rebuilt from the

@@ -35,7 +35,7 @@ capture stream.
 | Method | Danger | Args | Command | Notes |
 |---|---|---|---|---|
 | `status` | `SAFE` | — | `L` | One-shot snapshot of output V/A/W, limits, flags, `raw_flags` and full `raw` L reply. |
-| `set_voltage` | `CONFIRM` | `mv` int, model range, model step | `SV` | Setpoint; does not enable output. Allowed while the output is on only when `V` readback matches the requested value; refused when `mv` exceeds the voltage limit (clamped off-state `V` readback cannot confirm such a setpoint). Followed by `L`; success requires matching `V` readback. |
+| `set_voltage` | `CONFIRM` | `mv` int, model range, model step | `SV` | Setpoint; does not enable output. Allowed while the output is on only when `V` readback matches the requested value; refused when `mv` exceeds the voltage limit (clamped off-state `V` readback cannot confirm such a setpoint), and, with the output off, when `mv` equals the limit while `V` already reads the limit (an older setpoint above the limit reads the same). Followed by `L`; success requires matching `V` readback. |
 | `set_voltage_limit` | `CONFIRM` | `v` int, 0..model max | `SU` | Whole volts; may adjust the power limit. Followed by `L`. |
 | `set_current_limit` | `CONFIRM` | `ma` int, model range/ceiling, 10 mA step | `SI` | Device auto-adjusts the power limit; returned `status` is authoritative. PSP-2010 maximum representable setting is 9990 mA despite the 10 A rating (`SI 10.00`/`SIM` returned `I9.99`). |
 | `set_power_limit` | `CONFIRM` | `w` int, 0..200 | `SP` | Device auto-adjusts the current limit; returned `status` is authoritative. |
@@ -189,7 +189,13 @@ strictly parseable `L` reply.
   power, `SV` exact requested readback). `SV` is allowed while the output is
   on, with success requiring `V` readback to match; when off it is refused
   above the voltage limit because the clamped `V` readback cannot confirm the
-  setpoint. A status that never confirms the command returns `setpoint status
+  setpoint. For the same reason it is refused, while off, at exactly the
+  limit when `V` already reads the limit before `SV`: an older setpoint of
+  12 V under a 5 V limit reads `V05.00` like 5 V does, so a dropped
+  `SV 05.00` would pass and raising the limit later would bring 12 V back.
+  The way out is to set the voltage under a higher limit and lower the limit
+  afterwards; a request at the limit from a lower readback is still sent and
+  confirmed. A status that never confirms the command returns `setpoint status
   not updated (not confirmed)` instead of silently returning the old snapshot.
   Writes use `serialio.WriteAll`, and failures after any bytes of a mutating
   command were written (including partial writes, timeouts/malformed replies
@@ -216,7 +222,8 @@ strictly parseable `L` reply.
   Experiments configure voltage/limits first, then `set_output`; `set_voltage`
   also works while the output is on only when `V` readback confirms the
   requested value, and requires the voltage to be within the active limit so
-  off-state readback is not clamped.
+  off-state readback is not clamped (at the limit only when the readback can
+  show the change).
 - `CloseDevice` never changes output by default, so a transient
   `hwlab invoke psp/psu PowerSource.set_output on=true` persists. Experiments
   can set `off_on_close: true`; close then verifies the output is off using the

@@ -789,6 +789,13 @@ func invokeMethod(ctx context.Context, d *device, method string, args map[string
 		if limitMV := st.VoltageLimitV * 1000; mv > limitMV {
 			return nil, status.Errorf(codes.FailedPrecondition, "set_voltage: %d mV exceeds the current %d V voltage limit: setpoint not confirmed by the clamped off-state readback; raise set_voltage_limit first", mv, st.VoltageLimitV)
 		}
+		// A request exactly at the limit is not provable either when the
+		// clamped readback already shows the limit: an older setpoint above
+		// it (12 V under a 5 V limit) reads the same, so a dropped SV would
+		// pass, and raising the limit later would bring the old voltage back.
+		if !st.OutputOn && mv == st.VoltageLimitV*1000 && math.Abs(st.VoltageV-float64(st.VoltageLimitV)) <= 0.0005 {
+			return nil, status.Errorf(codes.FailedPrecondition, "set_voltage: %d mV equals the %d V voltage limit and the off-state readback already shows the limit (an older setpoint above it reads the same): setpoint not confirmed; set the voltage under a higher set_voltage_limit, then lower the limit", mv, st.VoltageLimitV)
+		}
 		return apply(ctx, d, protocol.SetVoltage(mv), "mv", mv, "voltage_v", func(st protocol.Status) any { return st.VoltageV },
 			func(st protocol.Status) bool {
 				return math.Abs(st.VoltageV-float64(mv)/1000) <= 0.0005

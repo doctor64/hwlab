@@ -723,6 +723,90 @@ func TestSetVoltageConfirmsReadback(t *testing.T) {
 	_ = p3.CloseDevice(ctx, "psu")
 }
 
+func TestSetVoltageAtLimitWithOutputOff(t *testing.T) {
+	ctx := context.Background()
+
+	// Old setpoint 12 V under a 5 V limit reads back 5.00 with the output
+	// off, exactly as 5 V would: set_voltage 5000 cannot be confirmed and
+	// must be refused before SV is sent.
+	f := newFakePSP()
+	p := newTestPlugin(f)
+	if err := p.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, p, "psu", "set_voltage", map[string]any{"mv": 12000.0})
+	mustInvoke(t, p, "psu", "set_voltage_limit", map[string]any{"v": 5.0})
+	_, err := invoke(t, p, "psu", "set_voltage", map[string]any{"mv": 5000.0})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "not confirmed") {
+		t.Errorf("set_voltage at limit with readback at limit err = %v, want FailedPrecondition not confirmed", err)
+	}
+	f.mu.Lock()
+	v := f.voltageMV
+	f.mu.Unlock()
+	if v != 12000 {
+		t.Errorf("setpoint after refused set_voltage = %d mV, want 12000 (no SV sent)", v)
+	}
+	// The documented way out: set the voltage under a higher limit, then
+	// lower the limit.
+	mustInvoke(t, p, "psu", "set_voltage_limit", map[string]any{"v": 6.0})
+	mustInvoke(t, p, "psu", "set_voltage", map[string]any{"mv": 5000.0})
+	mustInvoke(t, p, "psu", "set_voltage_limit", map[string]any{"v": 5.0})
+	f.mu.Lock()
+	v = f.voltageMV
+	f.mu.Unlock()
+	if v != 5000 {
+		t.Errorf("setpoint after raise/set/lower = %d mV, want 5000", v)
+	}
+	_ = p.CloseDevice(ctx, "psu")
+
+	// A scripted supply at V05.00 U05 must not see SV at all.
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if cmd == "L" {
+			return "V05.00A0.000W000.0U05I0.10P001F000010\r\n"
+		}
+		return ""
+	}}
+	ps := pluginWithPort(sp)
+	if err := ps.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 200.0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoke(t, ps, "psu", "set_voltage", map[string]any{"mv": 5000.0}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("scripted set_voltage at limit err = %v, want FailedPrecondition", err)
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	sp.mu.Unlock()
+	for _, w := range writes {
+		if strings.HasPrefix(w, "SV") {
+			t.Errorf("writes = %v: SV sent although the setpoint could not be confirmed", writes)
+		}
+	}
+	_ = ps.CloseDevice(ctx, "psu")
+
+	// When the readback is below the limit, a change to the limit is
+	// visible, so the request is sent and confirmed as before.
+	f2 := newFakePSP()
+	p2 := newTestPlugin(f2)
+	if err := p2.OpenDevice(ctx, "psu", nil); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, p2, "psu", "set_voltage_limit", map[string]any{"v": 5.0})
+	mustInvoke(t, p2, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+	res := mustInvoke(t, p2, "psu", "set_voltage", map[string]any{"mv": 5000.0})
+	if st := res["status"].(map[string]any); st["voltage_v"] != 5.0 {
+		t.Errorf("set_voltage to limit from 3.3 V status = %#v, want voltage_v=5", st)
+	}
+
+	// With the output on, V is the actual output, not a clamped setpoint,
+	// so a request at the limit is still allowed.
+	mustInvoke(t, p2, "psu", "set_voltage", map[string]any{"mv": 3300.0})
+	mustInvoke(t, p2, "psu", "set_output", map[string]any{"on": true})
+	mustInvoke(t, p2, "psu", "set_voltage", map[string]any{"mv": 5000.0})
+	mustInvoke(t, p2, "psu", "set_voltage", map[string]any{"mv": 5000.0})
+	mustInvoke(t, p2, "psu", "set_output", map[string]any{"on": false})
+	_ = p2.CloseDevice(ctx, "psu")
+}
+
 func TestUnknownCapabilityAndDevice(t *testing.T) {
 	f := newFakePSP()
 	p := newTestPlugin(f)

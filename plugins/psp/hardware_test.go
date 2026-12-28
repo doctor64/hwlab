@@ -216,8 +216,17 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 	vLimit := hwEnvInt(t, "HWLAB_PSP_VOLTAGE_LIMIT_V", 5)
 
 	t.Logf("setting safe values: %d mV, %d mA, %d W, voltage limit %d V", mv, ma, w, vLimit)
-	mustInvoke(t, p, id, "set_voltage_limit", map[string]any{"v": float64(vLimit)})
-	mustInvoke(t, p, id, "set_voltage", map[string]any{"mv": float64(mv)})
+	// set_voltage refuses a setpoint equal to the limit while the off-state
+	// readback already shows the limit (it cannot be confirmed), so set the
+	// voltage under a 1 V higher limit first and lower the limit afterwards.
+	if mv == vLimit*1000 {
+		mustInvoke(t, p, id, "set_voltage_limit", map[string]any{"v": float64(vLimit + 1)})
+		mustInvoke(t, p, id, "set_voltage", map[string]any{"mv": float64(mv)})
+		mustInvoke(t, p, id, "set_voltage_limit", map[string]any{"v": float64(vLimit)})
+	} else {
+		mustInvoke(t, p, id, "set_voltage_limit", map[string]any{"v": float64(vLimit)})
+		mustInvoke(t, p, id, "set_voltage", map[string]any{"mv": float64(mv)})
+	}
 	mustInvoke(t, p, id, "set_power_limit", map[string]any{"w": float64(w)})
 	resI := mustInvoke(t, p, id, "set_current_limit", map[string]any{"ma": float64(ma)})
 	st := resI["status"].(map[string]any)
