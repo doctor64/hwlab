@@ -310,7 +310,7 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 			// After a KOD the flag turns off before the current readback
 			// clears (~0.009-0.011 A); KOE is ignored in that state, and a
 			// second KOD clears it to 0.000. Do that before retrying KOE.
-			if err := d.writeLockedCtx(ctx, protocol.OutputOff()); err != nil {
+			if err := d.writeOutputOffLocked(ctx); err != nil {
 				return fail(err)
 			}
 			sent = true
@@ -323,7 +323,13 @@ func (d *device) setOutputLocked(ctx context.Context, on bool) (protocol.Status,
 			}
 			last = st
 		}
-		if err := d.writeLockedCtx(ctx, cmd); err != nil {
+		var err error
+		if on {
+			err = d.writeLockedCtx(ctx, cmd)
+		} else {
+			err = d.writeOutputOffLocked(ctx)
+		}
+		if err != nil {
 			if on && writeMayHaveSent(err) {
 				koeSent = true
 			}
@@ -419,6 +425,19 @@ func (d *device) writeLockedCtx(ctx context.Context, command string) error {
 		}
 	}
 	return d.rawWriteLocked(command)
+}
+
+// writeOutputOffLocked sends KOD without resynchronising first, even when the
+// link is out of step. KOD has no reply, so it cannot be confused with a late
+// L line, and repeating it is harmless. Resynchronising first would let a
+// silent supply (e.g. the L reply after KOE lost) keep KOD off the wire while
+// the output may be on. The link stays marked out of step, so the status
+// query that verifies the off state resynchronises before trusting a reply.
+func (d *device) writeOutputOffLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return d.rawWriteLocked(protocol.OutputOff())
 }
 
 func (d *device) rawWriteLocked(command string) error {

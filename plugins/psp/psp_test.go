@@ -2062,8 +2062,8 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if strings.Join(writes, "|") != "L|KOE|L|B|KOD|L" {
-			t.Errorf("writes = %v, want probe, KOE, lost L, resync B, rollback KOD, off L", writes)
+		if strings.Join(writes, "|") != "L|KOE|L|KOD|B|L" {
+			t.Errorf("writes = %v, want probe, KOE, lost L, rollback KOD, resync B, off L", writes)
 		}
 	})
 
@@ -2129,8 +2129,43 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 		sp.mu.Lock()
 		writes := append([]string(nil), sp.writes...)
 		sp.mu.Unlock()
-		if len(writes) < 6 || writes[1] != "KOE" || writes[3] != "B" || writes[4] != "KOD" {
-			t.Errorf("writes = %v, want KOE, resync B, then rollback KOD attempt", writes)
+		if len(writes) < 6 || writes[1] != "KOE" || writes[3] != "KOD" || writes[4] != "B" {
+			t.Errorf("writes = %v, want KOE, lost L, rollback KOD, then resync B", writes)
+		}
+	})
+
+	t.Run("silent supply after KOE still gets KOD", func(t *testing.T) {
+		// After KOE nothing answers, not even the resync query: KOD must
+		// still reach the wire before any resync is attempted.
+		silent := false
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if silent {
+				return ""
+			}
+			if cmd == "KOE" {
+				silent = true
+				return ""
+			}
+			if cmd == "L" {
+				return statusLine(false) // probe
+			}
+			return ""
+		}}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.CloseDevice(context.Background(), "psu") }()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "MAY STILL BE ON") {
+			t.Errorf("silent rollback err = %v, want Unavailable with %s and MAY STILL BE ON", err, ResultUnknown)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if len(writes) < 4 || strings.Join(writes[:4], "|") != "L|KOE|L|KOD" {
+			t.Errorf("writes = %v, want probe, KOE, lost L, then rollback KOD before any resync", writes)
 		}
 	})
 
@@ -2325,6 +2360,42 @@ func TestOffOnCloseReportsUnconfirmedOff(t *testing.T) {
 	sp.mu.Unlock()
 	if len(writes) < 2 || writes[len(writes)-2] != "KOD" {
 		t.Errorf("writes = %v, want a KOD before the status query", writes)
+	}
+	if closes != 1 {
+		t.Errorf("close count = %d, want 1", closes)
+	}
+}
+
+func TestOffOnCloseSendsKODOnOutOfStepLink(t *testing.T) {
+	// A status reply is lost, so the link is out of step, and from then on
+	// the supply is silent. off_on_close must still put KOD on the wire
+	// instead of failing on the resync query first.
+	silent := false
+	sp := &scriptedPort{reply: func(cmd string) string {
+		if silent || cmd != "L" {
+			return ""
+		}
+		return "V05.00A0.000W000.0U20I10.00P200F100010\r\n"
+	}}
+	p := pluginWithPort(sp)
+	ctx := context.Background()
+	if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 40.0, "off_on_close": true}); err != nil {
+		t.Fatal(err)
+	}
+	silent = true
+	if _, err := invoke(t, p, "psu", "status", nil); err == nil {
+		t.Fatal("status with a lost reply succeeded")
+	}
+	err := p.CloseDevice(ctx, "psu")
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "MAY STILL BE ON") || !strings.Contains(err.Error(), "off_on_close") {
+		t.Errorf("CloseDevice err = %v, want unconfirmed off_on_close", err)
+	}
+	sp.mu.Lock()
+	writes := append([]string(nil), sp.writes...)
+	closes := sp.closeCount
+	sp.mu.Unlock()
+	if len(writes) < 3 || strings.Join(writes[:3], "|") != "L|L|KOD" {
+		t.Errorf("writes = %v, want probe, lost L, then KOD before any resync", writes)
 	}
 	if closes != 1 {
 		t.Errorf("close count = %d, want 1", closes)

@@ -172,7 +172,11 @@ strictly parseable `L` reply.
   first resynchronises with a distinct read-only query (`B`, or `Q` after a
   failed `B`) while discarding late or partial `L` lines; if resynchronisation
   fails, the next command is refused with `serial link out of step` instead of
-  pairing a stale reply with a new request. Default timeout is 2 s because an
+  pairing a stale reply with a new request. `KOD` is the exception: it has no
+  reply and repeating it is harmless, so `set_output off`, the failed-`KOE`
+  rollback and `off_on_close` send it even on an out-of-step link, and only
+  the status query that verifies the off state resynchronises. A silent supply
+  therefore cannot keep `KOD` off the wire. Default timeout is 2 s because an
   `L` reply is ~50 bytes (about 0.21 s at 2400 baud).
 - Setpoint commands (`SV`/`SU`/`SI`/`SP`) are idempotent and verified after
   sending: bounded polling/retries check the expected `L` field (`SU` exact
