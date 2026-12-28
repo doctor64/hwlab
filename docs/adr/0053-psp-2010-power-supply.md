@@ -84,9 +84,10 @@ Serial ports are never probed unless configured, matching `scpi`/`modbus`:
 sending `L` to an unknown serial device can disturb it.
 
 - `HWLAB_PSP_HOSTS` lists supplies as comma-separated
-  `name=port[@baud][:model]` or `name=port[@baud],model` entries (default baud
+  `name=port[@baud]` or `name=port[@baud],model` entries (default baud
   2400, 8N1, no flow control; default model `psp-2010`), e.g.
-  `psu=/dev/ttyUSB0@2400,psp-603`. The model is stored on the entry, so direct
+  `psu=/dev/ttyUSB0@2400,psp-603`. A colon is part of the port path, as in
+  udev `by-path` names. The model is stored on the entry, so direct
   CLI/MCP invokes use that supply's profile without an experiment config;
   `psp-2010`, `psp-405` and `psp-603` are accepted and unknown models are
   refused. Malformed entries are not silently dropped: parsing returns an

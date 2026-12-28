@@ -138,8 +138,8 @@ supply is switched off in any case, and the error says whether that worked.
 calibration voltage and needs no confirmation.
 
 The GW Instek PSP power supplies (`psp`, control-only) are configured with
-`HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0@2400,psp-603` (or `:psp-603` suffix;
-GTL-232A-type RS-232 cable; DTR is asserted by default, `dtr:false` explicitly
+`HWLAB_PSP_HOSTS=psu=/dev/ttyUSB0@2400,psp-603` (the model follows the
+entry after a comma; GTL-232A-type RS-232 cable; DTR is asserted by default, `dtr:false` explicitly
 deasserts it; PTY paths skip DTR control) or `HWLAB_PSP_FAKE=1` for a synthetic
 device, then driven with `hwlab invoke psp/psu PowerSource.set_voltage --arg
 mv=3300 --yes` or as control-device steps in an experiment. The model is part

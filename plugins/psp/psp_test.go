@@ -126,9 +126,8 @@ func TestParseHosts(t *testing.T) {
 		t.Errorf("entry 2 = %+v", got[2])
 	}
 
-	// Model can be attached with a bare model token after the entry or a
-	// colon suffix.
-	got, err = parseHosts("psu=/dev/ttyUSB0@2400,psp-603, aux=/dev/ttyUSB1:psp-405, def=/dev/ttyUSB2")
+	// The model is a bare token after the entry.
+	got, err = parseHosts("psu=/dev/ttyUSB0@2400,psp-603, aux=/dev/ttyUSB1,PSP-405, def=/dev/ttyUSB2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,11 +143,19 @@ func TestParseHosts(t *testing.T) {
 	if got[2].ID != "def" || got[2].Path != "/dev/ttyUSB2" || got[2].Model != "" {
 		t.Errorf("default entry = %+v", got[2])
 	}
-	if _, err := parseHosts("psu=/dev/ttyUSB0@2400,psp-999"); err == nil {
-		t.Error("unknown comma model accepted")
+	if _, err := parseHosts("psu=/dev/ttyUSB0@2400,psp-999"); err == nil || !strings.Contains(err.Error(), "unknown model") {
+		t.Errorf("unknown model err = %v", err)
 	}
-	if _, err := parseHosts("psu=/dev/ttyUSB0@2400:psp-999"); err == nil || !strings.Contains(err.Error(), "unknown model") {
-		t.Errorf("unknown colon model err = %v", err)
+
+	// Colons belong to the port path: udev by-path names contain several.
+	const byPath = "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0"
+	got, err = parseHosts("psu=" + byPath + ", lab=" + byPath + "x@9600,psp-603")
+	if err != nil {
+		t.Fatalf("by-path entries: %v", err)
+	}
+	if len(got) != 2 || got[0].Path != byPath || got[0].Baud != 2400 || got[0].Model != "" ||
+		got[1].Path != byPath+"x" || got[1].Baud != 9600 || got[1].Model != "psp-603" {
+		t.Errorf("by-path entries = %+v", got)
 	}
 
 	// Malformed entries are reported instead of silently disappearing.
@@ -1125,7 +1132,7 @@ func TestMethodSchemasMatchContract(t *testing.T) {
 }
 
 func TestNewReadsEnvHostsAndFake(t *testing.T) {
-	t.Setenv(HostsEnv, "a=/dev/ttyUSB0@2400,psp-603,b=/dev/ttyUSB1@9600:psp-405")
+	t.Setenv(HostsEnv, "a=/dev/ttyUSB0@2400,psp-603,b=/dev/ttyUSB1@9600,psp-405")
 	t.Setenv(FakeEnv, "1")
 	devs, err := New().ListDevices(context.Background())
 	if err != nil {

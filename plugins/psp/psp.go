@@ -237,29 +237,22 @@ func parseHosts(v string) ([]Entry, error) {
 				out[len(out)-1].Model = model
 				continue
 			}
-			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud][:model] or name=port[@baud],model)", kv))
+			if strings.HasPrefix(strings.ToLower(kv), "psp") {
+				skipped = append(skipped, fmt.Sprintf("%q (unknown model; want psp-2010, psp-405 or psp-603)", kv))
+				continue
+			}
+			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud] or name=port[@baud],model)", kv))
 			continue
 		}
 		name, rest, ok := strings.Cut(kv, "=")
 		name = strings.TrimSpace(name)
 		rest = strings.TrimSpace(rest)
 		if !ok || name == "" || rest == "" {
-			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud][:model] or name=port[@baud],model)", kv))
+			skipped = append(skipped, fmt.Sprintf("%q (want name=port[@baud] or name=port[@baud],model)", kv))
 			continue
 		}
-		model := ""
-		if idx := strings.LastIndex(rest, ":"); idx > 0 {
-			suffix := rest[idx+1:]
-			if suffix != "" && !strings.ContainsAny(suffix, "/@") {
-				canonical, ok := canonicalModel(suffix)
-				if !ok {
-					skipped = append(skipped, fmt.Sprintf("%q (unknown model %q; want psp-2010, psp-405 or psp-603)", kv, suffix))
-					continue
-				}
-				model = canonical
-				rest = rest[:idx]
-			}
-		}
+		// A colon is part of the port path (/dev/serial/by-path/...-0:2:1.0-port0);
+		// the model follows as a separate ",model" token.
 		baud := DefaultBaud
 		path := rest
 		if idx := strings.LastIndex(rest, "@"); idx > 0 {
@@ -276,7 +269,7 @@ func parseHosts(v string) ([]Entry, error) {
 			skipped = append(skipped, fmt.Sprintf("%q (missing port)", kv))
 			continue
 		}
-		out = append(out, Entry{ID: name, Path: path, Baud: baud, Model: model, Source: "env"})
+		out = append(out, Entry{ID: name, Path: path, Baud: baud, Source: "env"})
 	}
 	var errs []string
 	if len(skipped) > 0 {
@@ -452,7 +445,7 @@ func (p *Plugin) find(id string) (Entry, error) {
 		}
 	}
 	return Entry{}, status.Errorf(codes.NotFound,
-		"psp device %q is not configured: list it in %s as name=port[@baud][:model] (e.g. psu=/dev/ttyUSB0,psp-2010) or enable %s", id, HostsEnv, FakeEnv)
+		"psp device %q is not configured: list it in %s as name=port[@baud][,model] (e.g. psu=/dev/ttyUSB0,psp-2010) or enable %s", id, HostsEnv, FakeEnv)
 }
 
 func defaultOptions(e Entry) options {
