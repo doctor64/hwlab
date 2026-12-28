@@ -198,6 +198,11 @@ strictly parseable `L` reply.
   two concurrent invokes on an unopened device cannot open the same serial port
   twice. A second `OpenDevice` while the device is already open is refused
   (`FailedPrecondition`); it does not replace or close the existing handle.
+  A `CloseDevice` whose caller gives up waiting for the id lock finishes in
+  the background, closing only the device that was open when it was called.
+  The next `CloseDevice` or `OpenDevice` of that id waits for it and returns
+  its error (e.g. `MAY STILL BE ON`) to exactly one caller; such an
+  `OpenDevice` opens nothing, and the next one proceeds.
 - Any remote command puts the supply in remote mode and locks the front panel.
   Remote mode persists after the port closes and is only released by the
   front-panel `REM` key; the plugin cannot clear it and documents this.

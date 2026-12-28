@@ -2849,6 +2849,162 @@ func TestCloseWaitingOnLockHonorsContextAndStillCloses(t *testing.T) {
 	}
 }
 
+// backgroundClosePlugin opens a new scripted port on every open. The first
+// port's off_on_close cannot confirm the output off, so closing it reports
+// MAY STILL BE ON; later ports are healthy.
+func backgroundClosePlugin(t *testing.T) (*Plugin, func() []*scriptedPort) {
+	t.Helper()
+	const good = "V05.00A0.000W000.0U20I10.00P200F100010\r\n"
+	var mu sync.Mutex
+	var ports []*scriptedPort
+	entry := Entry{ID: "psu", Source: "fake", Fake: true, Baud: 2400}
+	p := NewWith(
+		func() ([]Entry, error) { return []Entry{entry}, nil },
+		func(Entry, string, int) (Port, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			first := len(ports) == 0
+			calls := 0
+			sp := &scriptedPort{reply: func(cmd string) string {
+				if cmd != "L" {
+					return ""
+				}
+				calls++
+				if first && calls > 1 {
+					return "BAD\r\n" // off_on_close cannot confirm off
+				}
+				return good
+			}}
+			ports = append(ports, sp)
+			return sp, nil
+		},
+	)
+	return p, func() []*scriptedPort {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*scriptedPort(nil), ports...)
+	}
+}
+
+// startTimedOutClose opens the device with off_on_close and lets a close give
+// up while the id lock is held, so the close continues in the background.
+// The returned function releases the lock.
+func startTimedOutClose(t *testing.T, p *Plugin) func() {
+	t.Helper()
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0, "off_on_close": true}); err != nil {
+		t.Fatal(err)
+	}
+	l := p.idLock("psu")
+	l.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := p.CloseDevice(ctx, "psu"); status.Code(err) != codes.DeadlineExceeded {
+		l.Unlock()
+		t.Fatalf("close waiting on the lock err = %v, want DeadlineExceeded", err)
+	}
+	return l.Unlock
+}
+
+func closeCount(sp *scriptedPort) int {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.closeCount
+}
+
+func TestNextCloseWaitsForBackgroundCloseAndReturnsItsError(t *testing.T) {
+	p, ports := backgroundClosePlugin(t)
+	unlock := startTimedOutClose(t, p)
+	done := make(chan error, 1)
+	go func() { done <- p.CloseDevice(context.Background(), "psu") }()
+	select {
+	case err := <-done:
+		unlock()
+		t.Fatalf("second close returned %v before the background close ran", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlock()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second close did not return after the lock was released")
+	}
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "MAY STILL BE ON") {
+		t.Errorf("second close err = %v, want the background close's MAY STILL BE ON", err)
+	}
+	if n := closeCount(ports()[0]); n != 1 {
+		t.Errorf("first port closed %d times, want 1", n)
+	}
+	// The result is handed out once; the id is free again.
+	if err := p.CloseDevice(context.Background(), "psu"); err != nil {
+		t.Errorf("third close err = %v, want nil", err)
+	}
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := ports(); len(got) != 2 || closeCount(got[1]) != 0 || p.device("psu") == nil {
+		t.Fatalf("the new session was closed or not opened (ports %d)", len(got))
+	}
+	if err := p.CloseDevice(context.Background(), "psu"); err != nil {
+		t.Errorf("close of the new session err = %v", err)
+	}
+	if n := closeCount(ports()[1]); n != 1 {
+		t.Errorf("second port closed %d times, want 1", n)
+	}
+}
+
+func TestOpenWaitsForBackgroundCloseAndReturnsItsError(t *testing.T) {
+	p, ports := backgroundClosePlugin(t)
+	unlock := startTimedOutClose(t, p)
+	done := make(chan error, 1)
+	go func() { done <- p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}) }()
+	select {
+	case err := <-done:
+		unlock()
+		t.Fatalf("open returned %v before the background close ran", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlock()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("open did not return after the lock was released")
+	}
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "MAY STILL BE ON") ||
+		!strings.Contains(err.Error(), "not opened") {
+		t.Errorf("open err = %v, want the background close's MAY STILL BE ON and not opened", err)
+	}
+	if got := ports(); len(got) != 1 || closeCount(got[0]) != 1 || p.device("psu") != nil {
+		t.Fatalf("after the background close: ports %d, device open %v", len(got), p.device("psu") != nil)
+	}
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+		t.Fatalf("open after collecting the background error: %v", err)
+	}
+	if err := p.CloseDevice(context.Background(), "psu"); err != nil {
+		t.Errorf("close err = %v", err)
+	}
+}
+
+func TestWaitForBackgroundCloseHonorsContext(t *testing.T) {
+	p, ports := backgroundClosePlugin(t)
+	unlock := startTimedOutClose(t, p)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := p.OpenDevice(ctx, "psu", nil); status.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("open waiting for the background close err = %v, want DeadlineExceeded", err)
+	}
+	unlock()
+	// The result stays pending for the next caller.
+	if err := p.CloseDevice(context.Background(), "psu"); !strings.Contains(fmt.Sprint(err), "MAY STILL BE ON") {
+		t.Errorf("close after the timed-out open err = %v, want MAY STILL BE ON", err)
+	}
+	if n := closeCount(ports()[0]); n != 1 {
+		t.Errorf("port closed %d times, want 1", n)
+	}
+}
+
 func TestInvokeCanceledContextChecksBeforeOpenAndWrites(t *testing.T) {
 	const good = "V05.00A0.000W000.0U20I10.00P200F000010\r\n"
 	opened := 0

@@ -65,9 +65,19 @@ type Plugin struct {
 	list Lister
 	open Opener
 
-	mu    sync.Mutex
-	devs  map[string]*device
-	locks map[string]*ctxLock // per-device-id serialisation of Open/Close/Invoke
+	mu      sync.Mutex
+	devs    map[string]*device
+	locks   map[string]*ctxLock      // per-device-id serialisation of Open/Close/Invoke
+	closing map[string]*pendingClose // closes finishing in the background, by device id
+}
+
+// pendingClose is a CloseDevice whose caller gave up waiting for the id lock.
+// It closes only the device it was started for, and keeps the result for the
+// next CloseDevice or OpenDevice of the id, so a MAY STILL BE ON is not lost.
+type pendingClose struct {
+	dev  *device
+	done chan struct{} // closed when err is set
+	err  error
 }
 
 // ctxLock is a context-aware mutex. Its zero value is ready to use.
@@ -168,7 +178,7 @@ func (r *fakeRegistry) open(e Entry) (Port, error) {
 
 // NewWith injects enumeration and port opening (tests).
 func NewWith(l Lister, o Opener) *Plugin {
-	return &Plugin{list: l, open: o, devs: map[string]*device{}, locks: map[string]*ctxLock{}}
+	return &Plugin{list: l, open: o, devs: map[string]*device{}, locks: map[string]*ctxLock{}, closing: map[string]*pendingClose{}}
 }
 
 // idLock returns the lock serialising operations for one configured device id,
@@ -557,6 +567,14 @@ func pluginError(err error) error {
 
 // OpenDevice implements pluginsdk.Plugin.
 func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) error {
+	bgErr, err := p.awaitBackgroundClose(ctx, id)
+	if err != nil {
+		return err
+	}
+	if bgErr != nil {
+		return status.Errorf(status.Code(bgErr), "psp device %q: the earlier close finished in the background with an error, not opened (open again to continue): %s",
+			id, status.Convert(bgErr).Message())
+	}
 	l := p.idLock(id)
 	if err := l.lock(ctx); err != nil {
 		return status.FromContextError(err).Err()
@@ -585,29 +603,86 @@ func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) 
 
 // CloseDevice implements pluginsdk.Plugin.
 func (p *Plugin) CloseDevice(ctx context.Context, id string) error {
+	bgErr, err := p.awaitBackgroundClose(ctx, id)
+	if err != nil {
+		return err
+	}
+	if bgErr != nil {
+		// The background close already released the device; report its
+		// result to this caller.
+		return bgErr
+	}
 	l := p.idLock(id)
 	if err := l.lock(ctx); err != nil {
 		// Do not lose the close when the caller gives up waiting: finish it
 		// once the current operation on this id ends.
-		go func() {
-			l.Lock()
-			defer l.Unlock()
-			_ = p.closeDevice(id)
-		}()
+		p.startBackgroundClose(id, l)
 		return status.FromContextError(err).Err()
 	}
 	defer l.Unlock()
 	return p.closeDevice(id)
 }
 
-func (p *Plugin) closeDevice(id string) error {
+// startBackgroundClose closes the device open now under id once the id lock
+// is free. Only that device is closed: if it was released in the meantime,
+// nothing happens. OpenDevice and CloseDevice wait for a pending close before
+// they take the id lock, so no new device can be opened under id before the
+// result is collected.
+func (p *Plugin) startBackgroundClose(id string, l *ctxLock) {
 	p.mu.Lock()
 	d := p.devs[id]
-	delete(p.devs, id)
+	if d == nil || (p.closing[id] != nil && p.closing[id].dev == d) {
+		p.mu.Unlock()
+		return
+	}
+	pc := &pendingClose{dev: d, done: make(chan struct{})}
+	p.closing[id] = pc
 	p.mu.Unlock()
-	if d == nil {
+	go func() {
+		l.Lock()
+		defer l.Unlock()
+		pc.err = p.closeThis(id, d)
+		close(pc.done)
+	}()
+}
+
+// awaitBackgroundClose waits for a pending background close of id. bgErr is
+// its result, handed to exactly one caller; err is set only when ctx ended
+// first, and the close then stays pending for the next caller.
+func (p *Plugin) awaitBackgroundClose(ctx context.Context, id string) (bgErr, err error) {
+	p.mu.Lock()
+	pc := p.closing[id]
+	p.mu.Unlock()
+	if pc == nil {
+		return nil, nil
+	}
+	select {
+	case <-pc.done:
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing[id] != pc {
+		return nil, nil // another caller collected the result
+	}
+	delete(p.closing, id)
+	return pc.err, nil
+}
+
+func (p *Plugin) closeDevice(id string) error {
+	return p.closeThis(id, p.device(id))
+}
+
+// closeThis closes d if it is still the device open under id.
+func (p *Plugin) closeThis(id string, d *device) error {
+	p.mu.Lock()
+	if d == nil || p.devs[id] != d {
+		p.mu.Unlock()
 		return nil
 	}
+	delete(p.devs, id)
+	p.mu.Unlock()
 	if err := d.close(); err != nil {
 		return status.Errorf(codes.Unavailable, "close %s: %v", id, err)
 	}
