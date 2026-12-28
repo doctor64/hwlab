@@ -46,9 +46,20 @@ func invoke(t *testing.T, p *Plugin, dev, method string, args map[string]any) (m
 	}
 	resp, err := p.Invoke(context.Background(), req)
 	if err != nil {
+		checkResultUnknownFirst(t, err)
 		return nil, err
 	}
 	return resp.GetResult().AsMap(), nil
+}
+
+// checkResultUnknownFirst fails when an error carries the unknown-outcome
+// marker anywhere but at the start of its status message: the core
+// recognises it only there.
+func checkResultUnknownFirst(t *testing.T, err error) {
+	t.Helper()
+	if msg := status.Convert(err).Message(); strings.Contains(msg, ResultUnknown) && !strings.HasPrefix(msg, ResultUnknown) {
+		t.Errorf("%s is not at the start of the status message: %q", ResultUnknown, msg)
+	}
 }
 
 func mustInvoke(t *testing.T, p *Plugin, dev, method string, args map[string]any) map[string]any {
@@ -2143,6 +2154,7 @@ func TestFailedPowerOnRollsBackOutput(t *testing.T) {
 			DeviceId: "psu", Capability: pluginv1.CapPowerSource, Method: "set_output",
 			Args: mustStruct(t, map[string]any{"on": true}),
 		})
+		checkResultUnknownFirst(t, err)
 		if status.Code(err) != codes.Canceled || !strings.Contains(err.Error(), "the output was switched off") ||
 			!strings.Contains(err.Error(), ResultUnknown) {
 			t.Errorf("canceled rollback err = %v", err)

@@ -72,7 +72,16 @@ func deviceGone(err error) bool {
 }
 
 // resultUnknown matches the marker serial protocols use when a command may
-// have reached the device but no confirmation arrived.
+// have reached the device but no confirmation arrived. The marker counts only
+// at the start of the plugin's status message: further in, it may be text
+// the plugin merely quotes, such as a refused argument, and a refusal sent
+// nothing.
 func resultUnknown(err error) bool {
-	return strings.Contains(err.Error(), pluginsdk.ResultUnknown)
+	// The status of the plugin's answer itself: status.FromError would give
+	// the whole text of an error that wraps it as the message.
+	var se interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &se) {
+		return strings.HasPrefix(se.GRPCStatus().Message(), pluginsdk.ResultUnknown)
+	}
+	return strings.HasPrefix(err.Error(), pluginsdk.ResultUnknown)
 }

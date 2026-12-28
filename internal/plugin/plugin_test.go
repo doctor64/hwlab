@@ -178,4 +178,23 @@ func TestInterruptedDangerousCallHasAnUnknownOutcome(t *testing.T) {
 	if err := Outcome(context.Background(), true, "x", status.Error(codes.Unavailable, "write command (0 of 9 bytes): write boom")); err == nil || unknown(err) {
 		t.Errorf("failure before sending was treated as an unknown outcome: %v", err)
 	}
+	// The marker counts only at the start of the plugin's status message: an
+	// echoed argument further in is a refusal that sent nothing.
+	for name, err := range map[string]error{
+		"echoed query":    status.Errorf(codes.InvalidArgument, "%q is a query: use SCPI.query", "SENT_RESULT_UNKNOWN?"),
+		"echoed argument": status.Error(codes.InvalidArgument, "set_label: label SENT_RESULT_UNKNOWN: too long"),
+		"quoted reply":    status.Error(codes.Unavailable, `malformed L reply "SENT_RESULT_UNKNOWN": bad field`),
+	} {
+		if got := Outcome(context.Background(), true, "x", err); got == nil || unknown(got) {
+			t.Errorf("%s was treated as an unknown outcome: %v", name, got)
+		}
+	}
+	// A crash or lost connection wraps the plugin's answer; the marker at
+	// the start of that answer is still recognised.
+	if !resultUnknown(fmt.Errorf("psp invoke: %w", status.Error(codes.Unavailable, "SENT_RESULT_UNKNOWN: command was sent, result unknown: x"))) {
+		t.Error("a wrapped answer that starts with the marker is not recognised")
+	}
+	if resultUnknown(fmt.Errorf("psp invoke: %w", status.Error(codes.InvalidArgument, `"SENT_RESULT_UNKNOWN" is a query`))) {
+		t.Error("a wrapped refusal that quotes the marker is recognised")
+	}
 }

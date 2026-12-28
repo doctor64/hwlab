@@ -188,9 +188,10 @@ strictly parseable `L` reply.
   not updated (not confirmed)` instead of silently returning the old snapshot.
   Writes use `serialio.WriteAll`, and failures after any bytes of a mutating
   command were written (including partial writes, timeouts/malformed replies
-  during confirmation, and stale verification) carry the `SENT_RESULT_UNKNOWN`
-  marker so the core reports `UNKNOWN_OUTCOME` rather than a retryable
-  failure. Failures before any bytes are sent (validation, preflight reads,
+  during confirmation, and stale verification) begin their status message
+  with the `SENT_RESULT_UNKNOWN` marker so the core reports `UNKNOWN_OUTCOME`
+  rather than a retryable failure; the core recognises the marker only at
+  the start, so a refusal that merely quotes it stays an ordinary error. Failures before any bytes are sent (validation, preflight reads,
   zero-byte writes, canceled context, and a failed read-only resync query,
   even one written halfway) remain ordinary retryable errors.
 - Operations for each configured device id are serialized across
