@@ -807,6 +807,125 @@ func TestSetVoltageAtLimitWithOutputOff(t *testing.T) {
 	_ = p2.CloseDevice(ctx, "psu")
 }
 
+func TestBlockedWriteIsBounded(t *testing.T) {
+	// The serial driver's Write cannot be interrupted, so a write that never
+	// returns must not hold the caller (or the 3 s rollback) beyond the
+	// exchange timeout, must count as possibly sent, and must leave the port
+	// unused afterwards.
+	block := func(t *testing.T, cmd string) (func(p []byte) <-chan struct{}, func()) {
+		gate := make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(gate) }) }
+		t.Cleanup(release)
+		return func(p []byte) <-chan struct{} {
+			if string(p) == cmd+"\r" {
+				return gate
+			}
+			return nil
+		}, release
+	}
+	const offStatus = "V05.00A0.000W000.0U20I0.10P002F000010\r\n"
+	ctx := context.Background()
+
+	t.Run("KOE blocks", func(t *testing.T) {
+		gate, _ := block(t, "KOE")
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return offStatus
+			}
+			return ""
+		}, writeGate: gate}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if took := time.Since(start); took > time.Second {
+			t.Errorf("set_output with a blocked KOE took %s, want about the 100 ms timeout", took)
+		}
+		if err == nil || !strings.HasPrefix(status.Convert(err).Message(), ResultUnknown) ||
+			!strings.Contains(err.Error(), "not written within") || !strings.Contains(err.Error(), "MAY STILL BE ON") {
+			t.Errorf("err = %v, want result unknown, not written within, MAY STILL BE ON", err)
+		}
+		// Nothing more goes to the port: a status call is refused at once.
+		_, err = invoke(t, p, "psu", "status", nil)
+		if err == nil || strings.Contains(status.Convert(err).Message(), ResultUnknown) || !strings.Contains(err.Error(), "close and reopen") {
+			t.Errorf("status after blocked write err = %v, want a plain refusal to reuse the port", err)
+		}
+		sp.mu.Lock()
+		writes := append([]string(nil), sp.writes...)
+		sp.mu.Unlock()
+		if strings.Join(writes, "|") != "B|L" {
+			t.Errorf("writes = %v, want only the open's B and L (KOE still blocked)", writes)
+		}
+		_ = p.CloseDevice(ctx, "psu")
+	})
+
+	t.Run("rollback KOD blocks", func(t *testing.T) {
+		gate, _ := block(t, "KOD")
+		ls := 0
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				if ls++; ls == 1 {
+					return offStatus // probe
+				}
+			}
+			return "" // the L after KOE is lost
+		}, writeGate: gate, quietB: true}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true})
+		if took := time.Since(start); took > outputRollbackTimeout {
+			t.Errorf("failed power-on with a blocked KOD took %s, want under the %s rollback", took, outputRollbackTimeout)
+		}
+		if err == nil || !strings.Contains(err.Error(), "MAY STILL BE ON") || !strings.Contains(err.Error(), "not written within") {
+			t.Errorf("err = %v, want MAY STILL BE ON from the blocked KOD", err)
+		}
+		_ = p.CloseDevice(ctx, "psu")
+	})
+
+	t.Run("released write after timeout", func(t *testing.T) {
+		// When the blocked write returns later, the port stays refused for
+		// this device: its bytes may have reached the supply out of order.
+		gate, release := block(t, "SU 12")
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return offStatus
+			}
+			return ""
+		}, writeGate: gate}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := invoke(t, p, "psu", "set_voltage_limit", map[string]any{"v": 12.0})
+		if err == nil || !strings.HasPrefix(status.Convert(err).Message(), ResultUnknown) {
+			t.Errorf("set_voltage_limit with a blocked SU err = %v, want result unknown", err)
+		}
+		release()
+		if _, err := invoke(t, p, "psu", "status", nil); err == nil || !strings.Contains(err.Error(), "close and reopen") {
+			t.Errorf("status after the late write err = %v, want refusal", err)
+		}
+		if err := p.CloseDevice(ctx, "psu"); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		sp.closed = false // the opener hands out the same scripted port again
+		sp.mu.Unlock()
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatalf("reopen after a blocked write: %v", err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); err != nil {
+			t.Errorf("status after reopen: %v", err)
+		}
+		_ = p.CloseDevice(ctx, "psu")
+	})
+}
+
 func TestUnknownCapabilityAndDevice(t *testing.T) {
 	f := newFakePSP()
 	p := newTestPlugin(f)
@@ -906,9 +1025,18 @@ type scriptedPort struct {
 	// resync query later on.
 	quietB bool
 	bs     int // B commands written
+	// writeGate, when it returns a channel for a write, blocks that Write
+	// (outside the lock) until the channel is closed, like a serial write
+	// that never returns.
+	writeGate func(p []byte) <-chan struct{}
 }
 
 func (s *scriptedPort) Write(p []byte) (int, error) {
+	if s.writeGate != nil {
+		if gate := s.writeGate(p); gate != nil {
+			<-gate
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {

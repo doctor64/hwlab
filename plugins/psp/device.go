@@ -57,6 +57,12 @@ const ResultUnknown = pluginsdk.ResultUnknown
 
 var errResultUnknown = errors.New(ResultUnknown)
 
+// errWriteStuck marks a port whose command write did not return in time. The
+// serial driver's Write is a plain blocking system call that closing the port
+// does not reliably interrupt, so the plugin stops waiting for it and refuses
+// that port until the device is closed and opened again.
+var errWriteStuck = errors.New("serial write did not complete")
+
 func markResultUnknown(err error) error {
 	if err == nil || errors.Is(err, errResultUnknown) {
 		return err
@@ -138,6 +144,9 @@ type device struct {
 	// reply was consumed; the next command must resynchronise first.
 	desynced   bool
 	desyncFrom string
+	// stuck is set when a write did not return within its limit; a write may
+	// still be in flight, so no further command is sent on this port.
+	stuck error
 
 	mu ctxLock // serialises commands and status exchanges
 }
@@ -430,7 +439,7 @@ func (d *device) writeLockedCtx(ctx context.Context, command string) error {
 			return err
 		}
 	}
-	return d.rawWriteLocked(command)
+	return d.rawWriteLocked(ctx, command)
 }
 
 // writeOutputOffLocked sends KOD without resynchronising first, even when the
@@ -443,18 +452,53 @@ func (d *device) writeOutputOffLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return d.rawWriteLocked(protocol.OutputOff())
+	return d.rawWriteLocked(ctx, protocol.OutputOff())
 }
 
-func (d *device) rawWriteLocked(command string) error {
+// rawWriteLocked writes one command, waiting for it at most the exchange
+// timeout or until ctx's deadline, whichever comes first, so a blocked write
+// cannot outlive a bounded caller such as the failed-KOE rollback. A write that
+// does not return in time counts as sent (result unknown) and leaves the port
+// unusable for this device.
+func (d *device) rawWriteLocked(ctx context.Context, command string) error {
+	if d.stuck != nil {
+		return fmt.Errorf("port not used after an earlier write did not complete; close and reopen the device: %w", d.stuck)
+	}
+	limit := d.timeout
+	if dl, ok := ctx.Deadline(); ok {
+		if r := time.Until(dl); r < limit {
+			limit = r
+		}
+	}
+	if limit <= 0 {
+		return context.DeadlineExceeded
+	}
 	if err := d.port.ResetInput(); err != nil {
 		return fmt.Errorf("flush input: %w", err)
 	}
-	n, _, err := serialio.WriteAll(d.port, []byte(command))
-	if err != nil {
-		return &writeError{sent: n > 0, err: fmt.Errorf("write command (%d of %d bytes): %w", n, len(command), err)}
+	type result struct {
+		n   int
+		err error
 	}
-	return nil
+	done := make(chan result, 1)
+	port := d.port
+	go func() {
+		n, _, err := serialio.WriteAll(port, []byte(command))
+		done <- result{n, err}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return &writeError{sent: r.n > 0, err: fmt.Errorf("write command (%d of %d bytes): %w", r.n, len(command), r.err)}
+		}
+		return nil
+	case <-timer.C:
+		d.stuck = fmt.Errorf("%w: %q not written within %s", errWriteStuck, strings.TrimSpace(command), limit)
+		d.markDesynced(command)
+		return &writeError{sent: true, err: d.stuck}
+	}
 }
 
 func (d *device) markDesynced(command string) {
@@ -502,7 +546,7 @@ func (d *device) rawExchangeLocked(ctx context.Context, command string, accept f
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := d.rawWriteLocked(command); err != nil {
+	if err := d.rawWriteLocked(ctx, command); err != nil {
 		if writeMayHaveSent(err) {
 			d.markDesynced(command)
 		}

@@ -65,6 +65,16 @@ limit while the off-state readback already shows the limit,
 `V05.00/U05`, it set the voltage under a 6 V limit, lowered the limit to 5 V,
 and switched the output on and off; the state stayed as above.
 
+After writes became time-limited and every hardware test that switches the
+output on gained the shared fresh-status check (output off, voltage and all
+three limits at the safe values), `TestHardwarePSPSafeCycle`,
+`TestHardwarePSPDeferredCommands`, `TestHardwarePSPLatencyDistribution` and
+`TestHardwarePSPOffsetRemote` were rerun (57.8 s, all passed). The check passed
+before every `KOE` and every `KO` from off; status latency was 278–293 ms,
+`KOE` visible after about 293 ms, `KOD` confirmed after about 781 ms. Every
+command went through the time-limited write and none timed out; a write that
+never returns is covered by unit tests only. The state stayed as above.
+
 ## Updated-plugin rerun (2026-12-27)
 
 After the review-hardening changes, `bin/hwlab-plugin-psp` was rebuilt from the
@@ -325,7 +335,8 @@ HWLAB_PSP_TEST_EEP=1 \
   (`SENT_RESULT_UNKNOWN`/`UNKNOWN_OUTCOME`, KOE rollback, successful
   late-reply resync), entry model/port validation, PrepareConfig/config
   confirmation through the core, canceled lock waits, second-open refusal,
-  persistent fake state, and the interactive unplug/replug and format-switch
+  persistent fake state, a write that never returns (bounded wait, port
+  refused afterwards), and the interactive unplug/replug and format-switch
   probes were not rerun on hardware with the updated plugin (the EEP
   power-cycle probe was rerun on 2026-12-28) (the follow-up 2026-12-26 `set_voltage` probe above
   covers that readback logic).

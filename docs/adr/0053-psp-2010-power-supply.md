@@ -205,6 +205,15 @@ strictly parseable `L` reply.
   the start, so a refusal that merely quotes it stays an ordinary error. Failures before any bytes are sent (validation, preflight reads,
   zero-byte writes, canceled context, and a failed read-only resync query,
   even one written halfway) remain ordinary retryable errors.
+- Each write is waited for at most the exchange timeout, or until the
+  caller's deadline if that is sooner, so a blocked write cannot outlive the
+  3 s failed-`KOE` rollback or `off_on_close`. The serial driver's `Write` is
+  a plain blocking system call that closing the port does not reliably
+  interrupt, so the plugin stops waiting rather than cancelling it: the write
+  counts as sent (`SENT_RESULT_UNKNOWN`; a rollback `KOD` that does not return
+  reports `MAY STILL BE ON`), and the device sends nothing more on that port
+  until it is closed and opened again, because the bytes may still reach the
+  supply later.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port
@@ -260,7 +269,10 @@ strictly parseable `L` reply.
 
 Protocol golden/errata tests, fake-device plugin tests, a real-pty plugin
 test, a pty end-to-end control experiment through the core (including replay
-of recorded `invoke` events) and hardware-tagged tests exist.
+of recorded `invoke` events) and hardware-tagged tests exist. Every
+hardware test that switches the output on (`KOE`, or a `KO` from off) first
+reads a fresh status and stops unless the output is off and the voltage and
+all three limits match the expected safe values.
 
 On 2026-12-25 one real PSP-2010 was exercised through a Prolific USB-RS232
 adapter: the recorded hardware suite
@@ -315,8 +327,8 @@ The interactive unplug/replug and format-switch probes remain from the earlier
 revision; failure-path hardening (`SENT_RESULT_UNKNOWN` /
 `UNKNOWN_OUTCOME`, KOE rollback, successful late-reply resync), entry
 model/port validation, PrepareConfig confirmation through the core, canceled
-lock waits, second-open refusal and persistent fake state are unit/fake/pty
-tested only. PSP-405/603, 9600 baud, EEP recall/persistence semantics,
+lock waits, second-open refusal, persistent fake state and the bounded
+write wait are unit/fake/pty tested only. PSP-405/603, 9600 baud, EEP recall/persistence semantics,
 external-meter verification of output/offset voltage, and readback capture
 remain unverified. The unit was left with output off, restored to 5 V / 5 V
 limit / 100 mA / 1 W (the same values saved by `EEP`), offsets at the pre-run

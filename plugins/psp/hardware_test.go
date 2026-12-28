@@ -236,22 +236,8 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 	t.Logf("before KOE: raw=%v raw_flags=%v voltage_v=%v", before["raw"], before["raw_flags"], before["voltage_v"])
 	// SI can change the power limit after SP, so re-check every safe value
 	// from a fresh status query right before enabling the output.
-	var mismatches []string
-	if got := hwFloat(t, before, "voltage_v"); math.Abs(got-float64(mv)/1000) > 0.0005 {
-		mismatches = append(mismatches, fmt.Sprintf("voltage_v=%v, want %.3f", got, float64(mv)/1000))
-	}
-	if got := hwFloat(t, before, "voltage_limit_v"); int(got) != vLimit {
-		mismatches = append(mismatches, fmt.Sprintf("voltage_limit_v=%v, want %d", got, vLimit))
-	}
-	if got := hwFloat(t, before, "current_limit_a"); math.Abs(got-float64(ma)/1000) > 0.0011 {
-		mismatches = append(mismatches, fmt.Sprintf("current_limit_a=%v, want %.3f", got, float64(ma)/1000))
-	}
-	if got := hwFloat(t, before, "power_limit_w"); int(got) != w {
-		mismatches = append(mismatches, fmt.Sprintf("power_limit_w=%v, want %d", got, w))
-	}
-	if len(mismatches) > 0 {
-		t.Fatalf("refusing KOE: safe-cycle settings not confirmed (%s); status raw=%v", strings.Join(mismatches, "; "), before["raw"])
-	}
+	safe := hwSafe{mV: mv, voltageLimitV: vLimit, currentMA: ma, powerW: w}
+	hwRequireSafeStatus(t, before, safe, "KOE")
 	on := mustInvoke(t, p, id, "set_output", map[string]any{"on": true})
 	onst := on["status"].(map[string]any)
 	t.Logf("after KOE: %#v", onst)
@@ -267,6 +253,7 @@ func TestHardwarePSPSafeCycle(t *testing.T) {
 	}
 
 	// off_on_close must switch the output off when the device closes.
+	hwRequireSafeStatus(t, hwStatus(t, p, id), safe, "KOE for off_on_close")
 	mustInvoke(t, p, id, "set_output", map[string]any{"on": true})
 	if err := p.CloseDevice(ctx, id); err != nil {
 		t.Fatal(err)
@@ -347,6 +334,61 @@ func hwStatusRaw(t *testing.T, d *device) protocol.Status {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// hwSafe is the setting a test expects right before it switches the output on.
+type hwSafe struct {
+	mV, voltageLimitV, currentMA, powerW int
+}
+
+// hwSafeDefault is what hwRestoreSafe sets.
+var hwSafeDefault = hwSafe{mV: 5000, voltageLimitV: 5, currentMA: 100, powerW: 1}
+
+// mismatches lists every read-back value that differs from the safe setting.
+func (s hwSafe) mismatches(voltageV, voltageLimitV, currentLimitA, powerLimitW float64) []string {
+	var out []string
+	if math.Abs(voltageV-float64(s.mV)/1000) > 0.0005 {
+		out = append(out, fmt.Sprintf("voltage_v=%v, want %.3f", voltageV, float64(s.mV)/1000))
+	}
+	if int(voltageLimitV) != s.voltageLimitV {
+		out = append(out, fmt.Sprintf("voltage_limit_v=%v, want %d", voltageLimitV, s.voltageLimitV))
+	}
+	if math.Abs(currentLimitA-float64(s.currentMA)/1000) > 0.0011 {
+		out = append(out, fmt.Sprintf("current_limit_a=%v, want %.3f", currentLimitA, float64(s.currentMA)/1000))
+	}
+	if int(powerLimitW) != s.powerW {
+		out = append(out, fmt.Sprintf("power_limit_w=%v, want %d", powerLimitW, s.powerW))
+	}
+	return out
+}
+
+// hwRequireSafeBeforeOn reads a fresh status from a raw device right before a
+// KOE or an off-to-on KO and stops the test unless the output is off and the
+// voltage and all three limits match s. SI can raise the power limit after SP,
+// and a dropped setpoint leaves the old value, so a restore is not proof.
+func hwRequireSafeBeforeOn(t *testing.T, d *device, s hwSafe, what string) {
+	t.Helper()
+	st := hwStatusRaw(t, d)
+	bad := s.mismatches(st.VoltageV, float64(st.VoltageLimitV), st.CurrentLimitA, float64(st.PowerLimitW))
+	if st.OutputOn {
+		bad = append([]string{"output already on"}, bad...)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("refusing %s: safe settings not confirmed (%s); status %s", what, strings.Join(bad, "; "), st.Reply)
+	}
+}
+
+// hwRequireSafeStatus is hwRequireSafeBeforeOn for a plugin status map.
+func hwRequireSafeStatus(t *testing.T, st map[string]any, s hwSafe, what string) {
+	t.Helper()
+	bad := s.mismatches(hwFloat(t, st, "voltage_v"), hwFloat(t, st, "voltage_limit_v"),
+		hwFloat(t, st, "current_limit_a"), hwFloat(t, st, "power_limit_w"))
+	if on, _ := st["output_on"].(bool); on {
+		bad = append([]string{"output already on"}, bad...)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("refusing %s: safe settings not confirmed (%s); status raw=%v", what, strings.Join(bad, "; "), st["raw"])
+	}
 }
 
 func hwExpectFloat(t *testing.T, label string, got, want, tol float64) {
@@ -584,9 +626,7 @@ func TestHardwarePSPDeferredCommands(t *testing.T) {
 
 	// ---- KO toggle, safe settings, off again ----
 	restoreSafe()
-	if st := hwStatusRaw(t, d); st.OutputOn {
-		t.Fatalf("KO precondition: output already on")
-	}
+	hwRequireSafeBeforeOn(t, d, hwSafeDefault, "KO")
 	// Leave ~0.8 s after each KO before the next command: a second KO sent
 	// ~0.5 s after the first was observed to be ignored.
 	hwSend(t, d, protocol.OutputToggle(), 800*time.Millisecond)
@@ -713,6 +753,7 @@ func TestHardwarePSPLatencyDistribution(t *testing.T) {
 	// KOE: the immediate follow-up L sees the on flag.
 	for i := 0; i < 2; i++ {
 		hwSetOutputSettled(t, d, false)
+		hwRequireSafeBeforeOn(t, d, hwSafeDefault, "KOE")
 		t0 := time.Now()
 		hwSend(t, d, protocol.OutputOn(), 0)
 		st := hwStatusRaw(t, d)
@@ -752,6 +793,9 @@ func TestHardwarePSPLatencyDistribution(t *testing.T) {
 
 	// KO toggle reliability with 900 ms spacing.
 	for i := 0; i < 3; i++ {
+		if i%2 == 0 {
+			hwRequireSafeBeforeOn(t, d, hwSafeDefault, "KO")
+		}
 		hwSend(t, d, protocol.OutputToggle(), 900*time.Millisecond)
 		st := hwStatusRaw(t, d)
 		want := i%2 == 0
@@ -969,6 +1013,7 @@ func TestHardwarePSPOffsetRemote(t *testing.T) {
 	}
 
 	// With offsets disabled, V readback should stay at the setpoint.
+	hwRequireSafeBeforeOn(t, d, hwSafeDefault, "KOE")
 	hwSend(t, d, protocol.OutputOn(), 300*time.Millisecond)
 	st := hwStatusRaw(t, d)
 	v, err := protocol.ParseVoltage(hwLine(t, d, protocol.QueryVoltage()))
