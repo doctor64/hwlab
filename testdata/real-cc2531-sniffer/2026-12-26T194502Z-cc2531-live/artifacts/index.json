@@ -1,0 +1,35 @@
+[
+  {
+    "id": "a001",
+    "name": "cc2531-ch11.pcapng",
+    "kind": "pcap",
+    "mime_type": "application/vnd.tcpdump.pcapng",
+    "path": "artifacts/rf/cc2531-ch11.pcapng",
+    "size": 4620,
+    "source": "rf",
+    "capture": "rf",
+    "created_at": "2026-12-26T19:45:05.133882963Z",
+    "metadata": {
+      "capture.bad_crc_frames": "1",
+      "capture.lost_frames": "not measured",
+      "capture.malformed_records": "0",
+      "capture.unknown_records": "0",
+      "channel": "11",
+      "clock.device_resets": "0",
+      "clock.drift_ppm": "-25.24",
+      "clock.latency_max_ns": "3215165",
+      "clock.latency_mean_ns": "653963",
+      "clock.latency_min_ns": "0",
+      "clock.note": "relative timing between frames is device-timer accurate; absolute alignment is late by the unknown minimum USB transit latency",
+      "clock.offset_ns": "79825064",
+      "clock.resolution_ns": "31.25",
+      "clock.source": "device timer (1/32 us ticks), mapped by minimum-offset estimator",
+      "firmware": "ti-packet-sniffer",
+      "link_type": "283",
+      "packets": "41",
+      "rssi_mean_dbm": "-63.0",
+      "session.start_ns": "79678816",
+      "wall.start_utc": "2026-12-26T19:45:02.101632379Z"
+    }
+  }
+]

@@ -1,5 +1,5 @@
 // Package clockmap maps a device timer onto the hwlab session timeline from
-// per-message host receive times (shared by the nrf802154 and wstk plugins).
+// per-message host receive times (shared by the nrf802154, cc2531 and wstk plugins).
 package clockmap
 
 import (
@@ -7,8 +7,9 @@ import (
 	"math"
 )
 
-// ClockMap maps a device timer (µs since boot) onto the hwlab session
-// timeline.
+// ClockMap maps a device timer onto the hwlab session timeline. Map takes
+// microseconds for the existing serial devices; MapNs takes nanoseconds for
+// devices with finer timers (for example the CC2531 1/32 µs tick counter).
 //
 // Each message gives one sample of offset = host_rx_ns - device_ns. The sample
 // can only be too large (USB, OS and scheduling delay are never negative), so
@@ -19,8 +20,8 @@ import (
 // seen the drift of these seconds is in the result: see EarlyNs.
 //
 // What this does and does not give you: timestamps between two frames of this
-// device are accurate to the device timer (1 µs resolution, ppm-level drift).
-// The absolute alignment to the session timeline is biased late by the
+// device are accurate to the device timer (its resolution and ppm-level
+// drift). The absolute alignment to the session timeline is biased late by the
 // unknown minimum transit latency of the fastest path, early by at most
 // EarlyNs, and jittered by the estimator. Latency statistics are reported so callers can
 // state that uncertainty instead of assuming synchronization.
@@ -28,12 +29,12 @@ type ClockMap struct {
 	windowNs int64
 	keep     int
 
-	base    int64 // host ns of the first sample
-	wins    []clockWin
-	all     []clockWin // one entry per window, for the drift regression
-	lastDev int64
-	lastTs  int64
-	started bool
+	base      int64 // host ns of the first sample
+	wins      []clockWin
+	all       []clockWin // one entry per window, for the drift regression
+	lastDevNs int64
+	lastTs    int64
+	started   bool
 
 	stats ClockStats
 }
@@ -61,10 +62,49 @@ type ClockStats struct {
 func NewClockMap() *ClockMap { return &ClockMap{windowNs: 1_000_000_000, keep: 8} }
 
 // Map converts a device timestamp (µs) received at hostNs (session ns) to
-// session ns. Results are non-decreasing in call order.
+// session ns. Results are non-decreasing in call order. It is MapNs for a
+// microsecond-resolution device timer.
 func (c *ClockMap) Map(devUs, hostNs int64) int64 {
-	devNs := devUs * 1000
-	if c.started && devUs < c.lastDev-1_000_000 {
+	return c.MapNs(devUs*1000, hostNs)
+}
+
+// MapNs converts a device timestamp in nanoseconds received at hostNs (session
+// ns) to session ns. Results are non-decreasing in call order. It preserves
+// sub-microsecond device timers; the estimator itself still works in whole
+// nanoseconds.
+func (c *ClockMap) MapNs(devNs, hostNs int64) int64 {
+	est := c.observeNs(devNs, hostNs)
+	return c.mapWithOffset(devNs, hostNs, est)
+}
+
+// MapBatchNs maps several device timestamps that arrived in one host receive
+// event (for example one bulk USB transfer) using a single offset estimate.
+// devNs must be in non-decreasing device-time order. The estimator is updated
+// once from the newest timestamp in the batch, so device-time differences
+// between records in the same transfer are preserved instead of collapsing to
+// one host timestamp. Results are non-decreasing.
+func (c *ClockMap) MapBatchNs(devNs []int64, hostNs int64) []int64 {
+	if len(devNs) == 0 {
+		return nil
+	}
+	latest := devNs[0]
+	for _, d := range devNs[1:] {
+		if d > latest {
+			latest = d
+		}
+	}
+	est := c.observeNs(latest, hostNs)
+	out := make([]int64, len(devNs))
+	for i, d := range devNs {
+		out[i] = c.mapWithOffset(d, hostNs, est)
+	}
+	return out
+}
+
+// observeNs updates the offset estimator from one device timestamp received
+// at hostNs and returns the offset estimate in effect for that host event.
+func (c *ClockMap) observeNs(devNs, hostNs int64) int64 {
+	if c.started && devNs < c.lastDevNs-1_000_000_000 {
 		// The device timer jumped back by more than a second: it rebooted.
 		c.wins = c.wins[:0]
 		c.all = c.all[:0]
@@ -75,7 +115,7 @@ func (c *ClockMap) Map(devUs, hostNs int64) int64 {
 		c.base = hostNs
 		c.started = true
 	}
-	c.lastDev = devUs
+	c.lastDevNs = devNs
 	off := hostNs - devNs
 	idx := (hostNs - c.base) / c.windowNs
 	if n := len(c.wins); n > 0 && c.wins[n-1].idx == idx {
@@ -101,6 +141,10 @@ func (c *ClockMap) Map(devUs, hostNs int64) int64 {
 			est = w.min
 		}
 	}
+	return est
+}
+
+func (c *ClockMap) mapWithOffset(devNs, hostNs, est int64) int64 {
 	ts := devNs + est
 	if ts < c.lastTs {
 		ts = c.lastTs

@@ -1,0 +1,19 @@
+# Real TI CC2531 USB dongle (0451:16ae) already flashed with TI SmartRF
+# Packet Sniffer firmware. hwlab never flashes, replaces or upgrades the
+# firmware and never transmits with this backend.
+#
+#   hwlab devices
+#   hwlab run examples/cc2531-sniffer.yaml
+#
+# Or directly:
+#   hwlab sniffer capture --plugin cc2531 --channel 11 --duration 10s
+#   hwlab sniffer scan --plugin cc2531 --channels 11-26
+name: cc2531-sniffer
+duration: 10s
+
+devices:
+  sniffer:
+    plugin: cc2531
+    requires: [PacketCapture]
+    channel: 11
+    # decode: false

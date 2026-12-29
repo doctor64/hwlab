@@ -74,6 +74,33 @@ func (t *Tshark) Summaries(ctx context.Context, pcapPath string) ([]Summary, err
 	return ParseFields(string(out))
 }
 
+// genericProtocolLayers are container/payload names that tshark appends to
+// frame.protocols without identifying the dissector that explained the packet.
+var genericProtocolLayers = map[string]bool{
+	"data":     true,
+	"wpan-tap": true,
+}
+
+// ProtocolName returns the most specific protocol layer from tshark's
+// colon-separated frame.protocols field, skipping generic payload and
+// transport-wrapper layers. If every layer is generic, it falls back to the
+// last layer so the result is never empty for a non-empty input.
+func ProtocolName(protocols string) string {
+	layers := strings.Split(protocols, ":")
+	for i := len(layers) - 1; i >= 0; i-- {
+		name := strings.TrimSpace(layers[i])
+		if name != "" && !genericProtocolLayers[name] {
+			return name
+		}
+	}
+	for i := len(layers) - 1; i >= 0; i-- {
+		if name := strings.TrimSpace(layers[i]); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // ParseFields parses the tab-separated tshark field output used by Summaries.
 func ParseFields(out string) ([]Summary, error) {
 	var res []Summary

@@ -1,0 +1,34 @@
+# Real hardware: XDS110 EnergyTrace current + TI CC2531 802.15.4 sniffer in
+# ONE session on channel 15. No PPK2 is used.
+#
+# EnergyTrace is range 0, current-only (256 kSPS) and PROTOCOL_PARTIAL; voltage
+# is not measured (nominal_voltage is only an analysis assumption). Starting
+# the stream requires allow_target_power and `--yes`. The CC2531 must already
+# have TI Packet Sniffer firmware; hwlab never flashes it.
+#
+#   hwlab devices
+#   hwlab run --yes examples/cc2531-energytrace.yaml
+name: cc2531-energytrace
+duration: 10s
+
+devices:
+  power:
+    plugin: xds110
+    requires: [PowerMeasurement]
+    stream: energytrace
+    allow_target_power: true
+  radio:
+    plugin: cc2531
+    requires: [PacketCapture]
+    channel: 15
+
+analysis:
+  nominal_voltage: 3.3
+
+plots:
+  - name: overview
+    title: XDS110 EnergyTrace current + CC2531 802.15.4 packets
+    format: png
+  - name: overview
+    title: XDS110 EnergyTrace current + CC2531 802.15.4 packets
+    format: svg
