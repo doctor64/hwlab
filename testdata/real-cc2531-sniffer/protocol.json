@@ -1,0 +1,182 @@
+{
+  "kind": "REAL",
+  "note": "Protocol evidence from a real TI CC2531 USB dongle running TI SmartRF Packet Sniffer firmware. Control trace and record layout/timestamps/status values are from the live device; every MAC frame payload was replaced with synthetic bytes. No real PAN, addresses or payloads are retained.",
+  "recorded_utc": "2026-12-26",
+  "usb_identity": {
+    "vid": "0451",
+    "pid": "16ae",
+    "bcd_device": "0x5814",
+    "manufacturer": "Texas Instruments",
+    "product": "CC2531 USB Dongle",
+    "serial": ""
+  },
+  "interface": {
+    "number": 0,
+    "class": 255,
+    "subclass": 255,
+    "protocol": 255,
+    "endpoints": [
+      {
+        "address": "0x83",
+        "type": "Bulk IN",
+        "max_packet": 64
+      }
+    ]
+  },
+  "control_exchange": [
+    {
+      "step": "identity",
+      "direction": "in",
+      "bmRequestType": "0xc0",
+      "bRequest": 192,
+      "wValue": 0,
+      "wIndex": 0,
+      "length": 256,
+      "response_hex": "3125310505000100"
+    },
+    {
+      "step": "power_on_radio",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 197,
+      "wValue": 0,
+      "wIndex": 4,
+      "data_hex": ""
+    },
+    {
+      "step": "poll_ready",
+      "direction": "in",
+      "bmRequestType": "0xc0",
+      "bRequest": 198,
+      "wValue": 0,
+      "wIndex": 0,
+      "length": 1,
+      "response_hex": "00",
+      "note": "polls return 0x00; ready returns 0x04 (23 polls in this run)"
+    },
+    {
+      "step": "configure",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 201,
+      "wValue": 0,
+      "wIndex": 0,
+      "data_hex": ""
+    },
+    {
+      "step": "set_channel",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 210,
+      "wValue": 0,
+      "wIndex": 0,
+      "data_hex": "0f",
+      "note": "one byte channel, 11-26"
+    },
+    {
+      "step": "select_channel",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 210,
+      "wValue": 0,
+      "wIndex": 1,
+      "data_hex": "00"
+    },
+    {
+      "step": "start",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 208,
+      "wValue": 0,
+      "wIndex": 0,
+      "data_hex": ""
+    },
+    {
+      "step": "stop",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 209,
+      "wValue": 0,
+      "wIndex": 0,
+      "data_hex": ""
+    },
+    {
+      "step": "power_off_radio",
+      "direction": "out",
+      "bmRequestType": "0x40",
+      "bRequest": 197,
+      "wValue": 0,
+      "wIndex": 0,
+      "data_hex": ""
+    }
+  ],
+  "bulk_observations": {
+    "endpoint": "0x83",
+    "record_header": "type u8, payload_length u16 little-endian; total record length = 3 + payload_length",
+    "observed_delivery": "one record per bulk transfer in this run; parser must still reassemble arbitrary splits/coalescing",
+    "type_0_data": {
+      "payload": "u32 timestamp ticks (little-endian) + u8 wpan_len + wpan_len bytes",
+      "wpan_len": "frame bytes including the two trailing status bytes that replace the FCS",
+      "status": "byte -2 = signed RSSI raw value relative to -73 dBm (dBm = signed(raw) - 73); byte -1 = bit 7 CRC OK, bits 0-6 LQI/correlation",
+      "timestamp": "32-bit device counter in 1/32 us ticks; wraps every 2^32 ticks = 134.217728 s"
+    },
+    "type_1_tick": {
+      "payload": "u8 timestamp MSB",
+      "observed": "values increment by 4 about every 2.097 s and wrap 0xFC -> 0x00 at 134.21 s; tick 0 marks the 32-bit timestamp rollover",
+      "wrap": {
+        "tick_before": 252,
+        "tick_wrap": 0,
+        "last_dev_ts_before": 4291075526,
+        "first_dev_ts_after": 12159682
+      }
+    }
+  },
+  "records": [
+    {
+      "name": "data_short",
+      "hex": "001100669c63000c61884242678cb1d6fb2007eb",
+      "note": "short data frame, RSSI raw 0x07 (-66 dBm), CRC OK, LQI 107"
+    },
+    {
+      "name": "ack",
+      "hex": "000a0062fc63000502004223eb",
+      "note": "ACK frame, RSSI raw 0x23 (-38 dBm), CRC OK, LQI 107"
+    },
+    {
+      "name": "data_long",
+      "hex": "0064005a6da8005f61884242678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f24eb",
+      "note": "long data frame, RSSI raw 0x24 (-37 dBm), CRC OK, LQI 107"
+    },
+    {
+      "name": "data_bad_crc",
+      "hex": "00110001074b090c61884281a6cbf0153a5f106a",
+      "note": "frame reported with CRC OK bit clear and LQI 106"
+    },
+    {
+      "name": "tick_before_wrap",
+      "hex": "010100fc",
+      "note": "timestamp MSB record just before rollover"
+    },
+    {
+      "name": "data_before_wrap",
+      "hex": "001100c69dc4ff0c61884211365b80a5caef08eb",
+      "note": "last-frame timestamp before wrap observed as 4291075526 (0xFFD3...), structure sanitized"
+    },
+    {
+      "name": "tick_wrap_zero",
+      "hex": "01010000",
+      "note": "rollover marker; timestamp MSB wrapped to 0"
+    },
+    {
+      "name": "data_after_wrap",
+      "hex": "001100c28ab9000c61884222476c91b6db0008ea",
+      "note": "first post-wrap timestamp observed after tick 0"
+    },
+    {
+      "name": "tick_after_wrap",
+      "hex": "01010004",
+      "note": "next timestamp MSB record after rollover"
+    }
+  ],
+  "stream_hex": "001100669c63000c61884242678cb1d6fb2007eb000a0062fc63000502004223eb0064005a6da8005f61884242678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f24eb00110001074b090c61884281a6cbf0153a5f106a010100fc001100c69dc4ff0c61884211365b80a5caef08eb01010000001100c28ab9000c61884222476c91b6db0008ea01010004"
+}

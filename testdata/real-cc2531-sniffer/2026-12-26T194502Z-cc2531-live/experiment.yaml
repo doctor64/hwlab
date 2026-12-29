@@ -1,0 +1,8 @@
+name: cc2531-live
+duration: 3s
+devices:
+  rf:
+    plugin: cc2531
+    device: "0451:16ae@1-4"
+    channel: 11
+    decode: false

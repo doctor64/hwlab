@@ -151,19 +151,24 @@ func TestRunOwnsItsDevices(t *testing.T) {
 	}
 }
 
-// A USB power cycle takes the port from under every device on it.
-func TestPowerCycleOfADeviceInARunIsBusy(t *testing.T) {
-	l := newLab(t)
+// addHub puts "probe" on a port of a hub that can switch it.
+func (l *lab) addHub(t *testing.T) {
 	hub := stubDevice("hub", pluginv1.CapPowerSwitch)
 	hub.Properties = map[string]string{"usb_hub_location": "3-1"}
 	l.s.devs[1].Properties = map[string]string{"usb_location": "3-1.2", "usb": "303a:1001"}
 	l.s.devs = append(l.s.devs, hub)
 	l.s.info.Methods = append(l.s.info.Methods, &pluginv1.MethodSpec{Capability: pluginv1.CapPowerSwitch, Name: "power_cycle", Danger: pluginv1.Danger_DANGER_CONFIRM})
 	old := readUSBTopology
-	defer func() { readUSBTopology = old }()
+	t.Cleanup(func() { readUSBTopology = old })
 	readUSBTopology = func() usbTopology {
 		return usbTopology{devices: []usb.Device{{SysName: "3-1", VID: 1, PID: 1}, {SysName: "3-1.2", VID: 0x303a, PID: 0x1001}}, ttyLoc: map[string]string{}}
 	}
+}
+
+// A USB power cycle takes the port from under every device on it.
+func TestPowerCycleOfADeviceInARunIsBusy(t *testing.T) {
+	l := newLab(t)
+	l.addHub(t)
 	r := l.start(t, l.experiment(write(0)))
 	<-l.entered
 	_, err := l.Target(context.Background(), TargetRequest{Plugin: "stub", Device: "probe", Op: OpUSBPowerCycle, Confirm: true})
@@ -376,5 +381,119 @@ func TestCaptureDurationWithoutOverrun(t *testing.T) {
 	}
 	if l.s.planned[0] != 0 || l.s.planned[1] != int64(50*time.Millisecond) {
 		t.Errorf("durations given to the plugin: %v", l.s.planned)
+	}
+}
+
+// A power supply that was not closed properly may still be on: such a run is
+// not complete. What went wrong before stays the first error.
+func TestControlDeviceThatWasNotClosedFailsTheRun(t *testing.T) {
+	const left = "the output MAY STILL BE ON"
+	crash := fmt.Errorf("stub close device: %w", plugin.ErrCrashed)
+	for name, c := range map[string]struct {
+		device          string
+		err             error
+		fail            string // what fails before
+		code            string
+		first, contains string
+	}{
+		"refused":             {device: "probe", err: errors.New(left), code: apperr.UnknownOutcome, first: "closing probe failed", contains: left},
+		"plugin died":         {device: "probe", err: crash, code: apperr.UnknownOutcome, first: "probe was not closed, its plugin died", contains: "is unknown"},
+		"after a failed step": {device: "probe", err: errors.New(left), fail: "step", code: apperr.StepFailed, first: `step "write"`, contains: left},
+		"after a failed start": {device: "probe", err: errors.New(left), fail: "start", code: apperr.UnknownOutcome,
+			first: "start capture power: no trigger", contains: left},
+		"after a failed open": {device: "probe", err: errors.New(left), fail: "open", code: apperr.UnknownOutcome, first: "open power: gone", contains: left},
+		// The stream and the stop of a capture report the crash themselves.
+		"capture, plugin died": {device: "power", err: crash},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t)
+			l.s.close = func(id string) error {
+				if id == c.device {
+					return c.err
+				}
+				return nil
+			}
+			l.s.invoke = nil
+			probeOpen := make(chan struct{})
+			switch c.fail {
+			case "step":
+				l.s.invoke = func(context.Context, *pluginv1.InvokeRequest) error { return errors.New("refused") }
+			case "start":
+				l.s.start = func(context.Context, *pluginv1.StartCaptureRequest) error { return errors.New("no trigger") }
+			case "open":
+				l.s.openDevice = func(id string) error {
+					if id == "probe" {
+						close(probeOpen)
+						return nil
+					}
+					<-probeOpen
+					return errors.New("gone")
+				}
+			}
+			spec := l.experiment(write(0))
+			spec.Duration = 10 * time.Millisecond
+			r, err := l.StartCapture(context.Background(), spec)
+			if err == nil {
+				var res *RunResult
+				res, err = r.Result()
+				if want := map[bool]string{true: "complete", false: "failed"}[c.code == ""]; res.Status != want || (res.Error != "") != (c.code != "") {
+					t.Errorf("status %q, error %q", res.Status, res.Error)
+				}
+			}
+			got := Classify(err)
+			if got.Code != c.code || got.Retryable || !strings.HasPrefix(got.Message, c.first) || !strings.Contains(got.Message, c.contains) {
+				t.Errorf("%+v", got)
+			}
+		})
+	}
+}
+
+// The same for a single operation: what it did stays in the result, and one that
+// only read the device has nothing to undo.
+func TestTargetReportsAFailedClose(t *testing.T) {
+	const left = "the supply MAY STILL BE ON"
+	refused := func(context.Context, *pluginv1.InvokeRequest) error { return errors.New("refused") }
+	for name, c := range map[string]struct {
+		req     TargetRequest
+		invoke  func(context.Context, *pluginv1.InvokeRequest) error
+		err     error
+		warning string // instead of an error
+		first   string
+	}{
+		"read":              {req: TargetRequest{Op: "info"}, warning: "closing stub/probe failed: " + left},
+		"read, plugin died": {req: TargetRequest{Op: "info"}, err: plugin.ErrCrashed, warning: "is unknown"},
+		"change":            {req: TargetRequest{Op: "reset"}, first: "reset succeeded, but closing stub/probe failed"},
+		"failed change":     {req: TargetRequest{Op: "reset"}, invoke: refused, first: "refused"},
+		"change before a read": {req: TargetRequest{Op: "info", Pre: []TargetCall{{Capability: pluginv1.CapDebugProbe, Method: "write"}}},
+			first: "info succeeded, but"},
+		"dangerous configuration": {req: TargetRequest{Op: "info", Config: map[string]any{"supply_mv": 3300.0}}, first: "info succeeded, but"},
+		"usb power cycle":         {req: TargetRequest{Op: OpUSBPowerCycle}, first: "usb-power-cycle succeeded, but closing stub/hub failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t)
+			l.addHub(t)
+			l.s.info.DangerousConfigKeys = []string{"supply_mv"}
+			l.s.info.Methods = append(l.s.info.Methods, &pluginv1.MethodSpec{Capability: pluginv1.CapDebugProbe, Name: "reset", Danger: pluginv1.Danger_DANGER_CONFIRM})
+			l.s.invoke = c.invoke
+			if c.err == nil {
+				c.err = errors.New(left)
+			}
+			l.s.close = func(string) error { return c.err }
+			c.req.Plugin, c.req.Device, c.req.Confirm = "stub", "probe", true
+			res, err := l.Target(context.Background(), c.req)
+			if res == nil || (c.invoke == nil) != (res.Result != nil) {
+				t.Fatalf("the result is lost: %+v %v", res, err)
+			}
+			if c.warning != "" {
+				if err != nil || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], c.warning) {
+					t.Errorf("%v, warnings %q", err, res.Warnings)
+				}
+				return
+			}
+			got := Classify(err)
+			if got.Code != apperr.UnknownOutcome || got.Retryable || !strings.HasPrefix(got.Message, c.first) || !strings.Contains(got.Message, left) {
+				t.Errorf("%+v", got)
+			}
+		})
 	}
 }

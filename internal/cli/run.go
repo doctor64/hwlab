@@ -258,21 +258,25 @@ func ppk2Cmd(g *globals) *cobra.Command {
 	return root
 }
 
+const defaultSnifferPlugin = "nrf802154"
+
 func snifferCmd(g *globals) *cobra.Command {
-	root := &cobra.Command{Use: "sniffer", Short: "IEEE 802.15.4 / Zigbee / Thread sniffer (Nordic nRF52840)"}
+	root := &cobra.Command{Use: "sniffer", Short: "IEEE 802.15.4 / Zigbee / Thread sniffer (Nordic nRF52840 or TI CC2531)"}
 	var dur time.Duration
 	var channel int
-	var devSel string
+	var devSel, pluginID string
 	var noDecode bool
 	c := &cobra.Command{
 		Use:   "capture",
 		Short: "Capture 802.15.4 packets into the session timeline and a pcapng artifact",
-		Long: `Captures raw IEEE 802.15.4 frames from a Nordic sniffer on one channel. The
-session gets packet events (timestamp, channel, RSSI, LQI) and a pcapng artifact
-(802.15.4 TAP link type) that opens directly in Wireshark. If tshark is installed,
-frames are also decoded (Zigbee, 6LoWPAN, ...) into timeline events; raw capture
-never needs it.`,
-		Example: "  hwlab sniffer capture --channel 15 --duration 10s",
+		Long: `Captures raw IEEE 802.15.4 frames from a supported sniffer on one channel.
+--plugin selects the backend (default nrf802154 for Nordic nRF52840 sniffers;
+cc2531 for TI CC2531 dongles with TI Packet Sniffer firmware). The session gets
+packet events (timestamp, channel, RSSI, LQI) and a pcapng artifact (802.15.4
+TAP link type) that opens directly in Wireshark. If tshark is installed, frames
+are also decoded (Zigbee, 6LoWPAN, ...) into timeline events; raw capture never
+needs it.`,
+		Example: "  hwlab sniffer capture --channel 15 --duration 10s\n  hwlab sniffer capture --plugin cc2531 --channel 11 --duration 10s",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := map[string]any{"channel": float64(channel)}
@@ -280,12 +284,13 @@ never needs it.`,
 				cfg["decode"] = false
 			}
 			spec := app.RunSpec{Name: "sniffer-capture", Duration: dur,
-				Devices: []experiment.DeviceSpec{{Alias: "sniffer", Plugin: "nrf802154", Device: devSel, Config: cfg}}}
+				Devices: []experiment.DeviceSpec{{Alias: "sniffer", Plugin: pluginID, Device: devSel, Config: cfg}}}
 			return runAdhoc(cmd.Context(), g, spec)
 		},
 	}
 	c.Flags().DurationVar(&dur, "duration", 30*time.Second, "capture duration")
 	c.Flags().IntVar(&channel, "channel", 15, "802.15.4 channel (11-26)")
+	c.Flags().StringVar(&pluginID, "plugin", defaultSnifferPlugin, "sniffer plugin (nrf802154 or cc2531)")
 	c.Flags().StringVar(&devSel, "device", "", "device id/serial when several sniffers are attached")
 	c.Flags().BoolVar(&noDecode, "no-decode", false, "skip the optional tshark decoding pass")
 	root.AddCommand(c)
@@ -293,17 +298,19 @@ never needs it.`,
 	var channels string
 	var dwell time.Duration
 	var minPackets int
+	var scanPlugin string
 	sc := &cobra.Command{
 		Use:   "scan",
 		Short: "Listen on each channel for a short time and report activity",
 		Long: `Dwells on every selected channel and reports packet counts, RSSI and LQI
 statistics. "likely active" only means at least --min-packets frames were heard;
-it does not identify networks.`,
-		Example: "  hwlab sniffer scan --dwell 2s --channels 11-26",
+it does not identify networks. --plugin selects the backend (default nrf802154;
+cc2531 for TI CC2531 dongles).`,
+		Example: "  hwlab sniffer scan --dwell 2s --channels 11-26\n  hwlab sniffer scan --plugin cc2531 --channels 11-26",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			args := map[string]any{"channels": channels, "dwell_ms": float64(dwell.Milliseconds()), "min_packets": float64(minPackets)}
-			res, err := g.app.Invoke(cmd.Context(), appInvoke("nrf802154", devSel, "PacketCapture", "scan", args, false))
+			res, err := g.app.Invoke(cmd.Context(), appInvoke(scanPlugin, devSel, "PacketCapture", "scan", args, false))
 			if err != nil {
 				return err
 			}
@@ -316,6 +323,7 @@ it does not identify networks.`,
 	sc.Flags().StringVar(&channels, "channels", "11-26", "channels to scan, e.g. 11-26 or 15,20,25")
 	sc.Flags().DurationVar(&dwell, "dwell", time.Second, "time spent on each channel")
 	sc.Flags().IntVar(&minPackets, "min-packets", 3, "packets needed to call a channel likely active")
+	sc.Flags().StringVar(&scanPlugin, "plugin", defaultSnifferPlugin, "sniffer plugin (nrf802154 or cc2531)")
 	sc.Flags().StringVar(&devSel, "device", "", "device id/serial when several sniffers are attached")
 	root.AddCommand(sc)
 	return root

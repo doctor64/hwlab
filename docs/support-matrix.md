@@ -15,6 +15,7 @@ Code, fixtures and passing tests are not hardware validation.
 | bflb: native boot-ROM ISP over the chip's USB (or a UART) | complete | real-hardware-partial | real | vendor-sdk | no |
 | can: SocketCAN (Linux) + virtual bus | complete | synthetic | synthetic | native | no |
 | cc2340: internal/ti/cc23xx over internal/adiv5 + internal/cortexm; reached through native XDS110 and CMSIS-DAP HID | partial | real-hardware-partial | real | native | no |
+| cc2531: TI Packet Sniffer firmware over USB (capture, scan, decode) | complete | real-hardware-partial | real | native | no |
 | ccdebugger: native Go USB (CC Debugger 0451:16a2, SmartRF04DD 11a0:eb20) | partial | real-hardware-partial | real | native | no |
 | ccdebugger: cc-tool fallback | complete | synthetic | none | optional-external-tool | no |
 | cmsisdap: native Go CMSIS-DAP over Linux usbfs bulk (v2) and hidraw (v1), or macOS IOKit bulk (v2 only) + generic ADIv5 (internal/adiv5) + generic Cortex-M (internal/cortexm, shared with ST-Link) + JTAG chain scan (internal/jtag) + target-memory RTT (internal/rtt, simulator-tested) | partial | real-hardware-partial | real | native | no |
@@ -158,6 +159,35 @@ Code, fixtures and passing tests are not hardware validation.
   - neither probe reports the clock it really generates
   - pipelined program and flash protection (flashProt, chipEraseRetain) offsets are not implemented / decoded
   - flash program through CMSIS-DAP was exercised only as the restore
+
+### cc2531 — TI CC2531 USB 802.15.4 sniffer
+
+**TI Packet Sniffer firmware over USB (capture, scan, decode)**
+
+- implementation: complete; validation: real-hardware-partial; dependency: native (CC2531 USB dongle already flashed with TI SmartRF Packet Sniffer firmware (not provided or flashed by hwlab); udev access to 0451:16ae)
+- verified:
+  - USB discovery and topology identity of a real CC2531 dongle (0451:16ae, interface 0, bulk IN 0x83, no serial)
+  - live TI control protocol: identity, power-on, ready polling, configure, channel, start/stop and power-off; a 137 s protocol capture crossed the 32-bit timer rollover (1797 data records, 65 tick records)
+  - channel capture via the plugin/CLI: 3 s on channel 11 recorded 41 packets into a Wireshark-readable 802.15.4 TAP pcapng with channel/RSSI/LQI; one bad-CRC frame retained and warned
+  - optional tshark decoding: a 2 s capture produced 18 packet events and 11 decoded timeline events; missing tshark is non-fatal
+  - channel scan: channel 11 reported active with RSSI/LQI, channel 23 inactive; CLI --plugin cc2531
+  - combined real session with XDS110 EnergyTrace (0451:bef3) on channel 15: 2,560,000 current samples at 256 kSPS, 7 CC2531 packet events and 4 decoded events, pcapng TAP channel 15; both clock bounds reported and explain kept cross-device ordering undetermined
+  - repeated cycles: 15 consecutive channel-15 captures completed with artifacts and a following scan succeeded
+  - full 137 s plugin capture crossed the 32-bit timer wrap (319 packets; raw 4259028865 -> 21695541, extended continued to 4316662837; session and pcapng timestamps monotonic)
+  - software USB reset and physical unplug/replug during capture both produced explicit errors, kept partial artifacts, released the interface and recovered on a subsequent capture; unplug re-enumerated at a new USB address with the same topology id
+  - sanitized recorded channel-11 session fixture (41 packets, one bad CRC, clock bounds) replays offline through timeline and pcapng with no plugin or hardware
+  - protocol/parser/simulator and plugin tests; make test, make race and make check-cgo pass
+- unverified:
+  - absolute timestamp accuracy against a reference clock (unknown USB transit latency)
+  - persistent TI sniffer firmware error-state induction (no safe deterministic trigger; unplug/replug and software USB reset recovery were exercised instead)
+  - Killerbee-compatible Bumblebee firmware capture/injection (Phase 2)
+  - macOS and Windows transports
+  - second dongle model or CC2531 firmware other than TI SmartRF Packet Sniffer
+- known gaps:
+  - TI Packet Sniffer firmware is receive-only; PacketInjection is not exposed in Phase 1
+  - firmware must be flashed outside hwlab; the plugin never flashes or replaces it
+  - tshark is an optional external decoder
+  - hardware frame loss is not measured
 
 ### ccdebugger — TI CC-Debugger / CC2530 debug interface
 

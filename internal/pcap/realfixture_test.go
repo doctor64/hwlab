@@ -82,3 +82,56 @@ func TestRadioFixturesContainOnlySyntheticMACFrames(t *testing.T) {
 		})
 	}
 }
+
+// Recorded timing, TAP metadata and lengths of a real CC2531 capture; every
+// MAC frame is synthetic so the fixture contains no original network identities.
+func TestCC2531FixtureContainsOnlySyntheticMACFrames(t *testing.T) {
+	path := "../../testdata/real-cc2531-sniffer/2026-12-26T194502Z-cc2531-live/artifacts/rf/cc2531-ch11.pcapng"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte("0451:16ae@1-4")) {
+		t.Fatal("interface must use the documented fictional topology id")
+	}
+	if bytes.Contains(raw, []byte("0451:16ae@1-12.6")) {
+		t.Fatal("pcapng leaks the bench topology id")
+	}
+	capture, err := ReadNG(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capture.LinkType != LinkIEEE802154TAP || len(capture.Packets) != 41 || capture.Received != 41 {
+		t.Fatalf("capture: link=%d packets=%d received=%d", capture.LinkType, len(capture.Packets), capture.Received)
+	}
+	if capture.Packets[0].TsNs != 123_234_512 || capture.Packets[40].TsNs != 2_732_229_439 {
+		t.Errorf("recorded timestamps changed: first=%d last=%d", capture.Packets[0].TsNs, capture.Packets[40].TsNs)
+	}
+	for i, packet := range capture.Packets {
+		if i > 0 && packet.TsNs < capture.Packets[i-1].TsNs {
+			t.Fatalf("timestamps not monotone at %d", i)
+		}
+		frame := packet.Data
+		if len(frame) < 4 {
+			t.Fatalf("packet %d: short TAP header", i)
+		}
+		header := int(binary.LittleEndian.Uint16(frame[2:4]))
+		if header < 4 || header > len(frame) {
+			t.Fatalf("packet %d: invalid TAP size %d", i, header)
+		}
+		frame = frame[header:]
+		var want []byte
+		if len(frame) == 3 {
+			want = []byte{0x02, 0x00, byte(i + 1)}
+		} else {
+			prefix := []byte{0x41, 0x88, 0x01, 0xfe, 0xca, 0x01, 0x00, 0x02, 0x00}
+			if len(frame) < len(prefix) {
+				t.Fatalf("packet %d: unexpected frame length %d", i, len(frame))
+			}
+			want = append(prefix, make([]byte, len(frame)-len(prefix))...)
+		}
+		if !bytes.Equal(frame, want) {
+			t.Fatalf("packet %d: non-synthetic MAC bytes in privacy-safe fixture", i)
+		}
+	}
+}

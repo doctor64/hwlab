@@ -4,6 +4,7 @@
 |---|---|---|---|
 | nRF52840 DK, nRF 802.15.4 Sniffer firmware (1915:154b) | `nrf802154` | **validated** (scan, capture, pcapng/TAP, tshark decode, replay); transmit (zigbee-rs radio lab firmware) and dongle DFU **simulator-only** | see below |
 | Nordic PPK2 (1915:c00a) | `ppk2` | **validated** (ampere, source, 10 min stress, replug); calibration vs. known load, digital signals and [recovery from a cut command](#ppk2-open-check-of-a-cut-command) unverified | [results](notes/phase2-ppk2-results.md) |
+| TI CC2531 USB dongle (0451:16ae) with TI SmartRF Packet Sniffer firmware | `cc2531` | **validated** (discovery, channel capture, pcapng/TAP, tshark decode, channel scan); receive-only and **never flashes firmware**; Bumblebee capture/injection planned (Phase 2); absolute timing accuracy unverified | [below](#ti-cc2531-802154-sniffer-on-linux), [ADR 0054](adr/0054-cc2531-sniffer.md), [results](notes/phase-cc2531-sniffer-results.md) |
 | SEGGER J-Link / RTT (`jlink-segger`) | `jlink` | **hardware-validated (non-destructive ops on a J-Link OB); target RTT data, write and flash unverified** | see below, [ADR 0012](adr/0012-jlink-debugprobe.md), [results](notes/phase3c-jlink-results.md) |
 | SEGGER J-Link, native (`jlink-native`) | `jlinknative` | **real-hardware-validated on an EFR32MG1P** (SWD, Cortex-M debug, RTT, unplug/replug); JTAG untested, nRF52840/multi-probe not run. **macOS:** read-only run on a J-Link OB (discovery, info, SWD identify, memory reads, halt/resume, busy) | [J-Link native](#j-link-native-jlink-native), [ADR 0034](adr/0034-native-jlink.md), [results](notes/phase-native-jlink-results.md), [macOS](#native-usb-probes-on-macos) |
 | TI CC-Debugger (0451:16a2) or Chipcon SmartRF04DD (11a0:eb20) + CC2530 | `ccdebugger` | **read/debug validated** (native identify, lock/IEEE/info page, registers, SFR, XDATA scratch write, halt/resume, breakpoint, step, flash read and CRC verify matching cc-tool; replay); native chip/page erase, program and config write implemented, **not run on hardware** | see below, [ADR 0018](adr/0018-native-ccdebugger.md), [ADR 0013](adr/0013-ccdebugger-backend.md), [results](notes/phase3d-native-results.md), [phase 15](notes/phase15-ccdebugger-results.md) |
@@ -47,6 +48,60 @@ hwlab sniffer capture --channel 15 --duration 10s [--no-decode]
 Open `<session>/artifacts/sniffer/nrf802154-chN.pcapng` in Wireshark; the
 `clock.*` artifact metadata describes timing uncertainty
 ([ADR 0010](adr/0010-nrf802154-sniffer.md)).
+
+## TI CC2531 802.15.4 sniffer on Linux
+
+Use a CC2531 USB dongle already flashed with TI's SmartRF Packet Sniffer
+firmware (`0451:16ae`, one vendor-specific interface with bulk IN `0x83`).
+hwlab never flashes, replaces or upgrades dongle firmware and this backend is
+receive-only; Bumblebee firmware capture/injection is Phase 2.
+
+1. Give your user access to the USB device (or install a udev rule):
+
+   ```sh
+   echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="0451", ATTR{idProduct}=="16ae", TAG+="uaccess"' | \
+     sudo tee /etc/udev/rules.d/70-cc2531-sniffer.rules
+   sudo udevadm control --reload-rules
+   sudo udevadm trigger --attr-match=idVendor=0451 --attr-match=idProduct=16ae
+   ```
+
+   Keep the number below 73: systemd grants `uaccess` access in
+   `73-seat-late.rules`, so a later rule (for example `99-`) tags the device
+   without giving your user access. `getfacl /dev/bus/usb/<bus>/<dev>` should
+   show `user:<you>:rw-`.
+
+2. Optional: install `tshark` for decoded events. Without it capture still
+   works and records `decode=skipped: ...` in the artifact metadata.
+
+3. Run discovery, scan or capture (the dongle reports no serial; its id is
+   topology-based, e.g. `0451:16ae@1-12.6`):
+
+   ```sh
+   hwlab devices
+   hwlab sniffer scan --plugin cc2531 --channels 11-26 --dwell 1s
+   hwlab sniffer capture --plugin cc2531 --channel 11 --duration 10s
+   ```
+
+Open `<session>/artifacts/sniffer/cc2531-chN.pcapng` in Wireshark
+(802.15.4 TAP link type with channel, RSSI and LQI). Bad-CRC frames are kept
+and marked `crc_ok=false`; the capture result warns when any were seen. The
+`clock.*` metadata reports 1/32 us device-timer resolution, drift/latency
+statistics and the unknown USB transit latency
+([ADR 0054](adr/0054-cc2531-sniffer.md)).
+
+## Combined XDS110 EnergyTrace + CC2531 (channel 15)
+
+```sh
+hwlab devices
+hwlab run --yes examples/cc2531-energytrace.yaml
+```
+
+EnergyTrace is range 0, current-only (256 kSPS) and PROTOCOL_PARTIAL; its
+absolute current accuracy is unverified and voltage/energy are not measured by
+the stream, so `analysis.nominal_voltage` is only an analysis assumption. The
+CC2531 side uses channel 15 and TI Packet Sniffer firmware; hwlab never flashes
+it. See [results](notes/phase-cc2531-sniffer-results.md) and
+[ADR 0054](adr/0054-cc2531-sniffer.md).
 
 ## nRF 802.15.4 transmit (zigbee-rs radio lab firmware)
 
@@ -215,9 +270,21 @@ hwlab drives SEGGER's own `JLinkExe`; it never bundles or reimplements it.
    `EFR32MG21AxxxF1024`), an ordering code where SEGGER writes `xxx`, or a unique
    prefix of at least 6 characters; an unknown or ambiguous name fails with
    `INVALID_ARGUMENT` and no session is started. Every script also begins with
-   `exec HideDeviceSelection = 1` and `exec SuppressInfoUpdateFW`; `SetBatchMode` is
-   not used (it answers dialogs with their default, which for an "unsecure?" prompt is
-   a mass erase), and firmware updates are never run.
+   `exec DisableAutoUpdateFW`, `exec SuppressInfoUpdateFW` and
+   `exec HideDeviceSelection = 1`; `SetBatchMode` is not used (it answers dialogs with
+   their default, which for an "unsecure?" prompt is a mass erase).
+4. hwlab does not want the firmware of a probe updated, but SEGGER's software may do
+   it when it opens the probe. A plain memory read once started such an update without
+   asking; the probe was in its boot loader. So:
+   * J-Link software older than V7.82c is refused: it cannot take a command like
+     `DisableAutoUpdateFW` before it opens the probe (release notes of V7.82c).
+     `HWLAB_JLINK_ALLOW_PROBE_FIRMWARE_UPDATE=1` in the environment of hwlab accepts it,
+     and with it that the firmware of the probe may be updated.
+   * A probe that may be in its boot loader (`1366:0101`, one vendor interface, no serial
+     port) is first asked for its firmware name over USB, because older J-Links use the
+     same id. If it is the boot loader or gives no answer, `JLinkExe` is not started, with
+     the variable set too. Unplug the probe, power it off, and plug it in again without
+     holding its IF BOOT/RESET button.
 
 ```yaml
 devices:
