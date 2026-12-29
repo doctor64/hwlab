@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3239,6 +3240,107 @@ func TestOpenWaitsForBackgroundCloseAndReturnsItsError(t *testing.T) {
 	}
 	if err := p.CloseDevice(context.Background(), "psu"); err != nil {
 		t.Errorf("close err = %v", err)
+	}
+}
+
+// closeRegisteredInGap runs call and holds it after its first check for a
+// pending close, before it takes the id lock. Meanwhile a close gives up on
+// the lock, continues in the background and finishes. call then goes on and
+// its result is returned.
+func closeRegisteredInGap(t *testing.T, p *Plugin, call func() error) error {
+	t.Helper()
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0, "off_on_close": true}); err != nil {
+		t.Fatal(err)
+	}
+	inGap, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	p.gapHook = func() {
+		// Hold only call; the close below passes through.
+		if held.CompareAndSwap(false, true) {
+			close(inGap)
+			<-release
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	<-inGap
+	l := p.idLock("psu")
+	l.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := p.CloseDevice(ctx, "psu"); status.Code(err) != codes.DeadlineExceeded {
+		l.Unlock()
+		close(release)
+		t.Fatalf("close waiting on the lock err = %v, want DeadlineExceeded", err)
+	}
+	p.mu.Lock()
+	pc := p.closing["psu"]
+	p.mu.Unlock()
+	l.Unlock()
+	if pc == nil {
+		close(release)
+		t.Fatal("the timed-out close is not pending")
+	}
+	select {
+	case <-pc.done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("the background close did not finish")
+	}
+	close(release)
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("call did not return")
+		return nil
+	}
+}
+
+func TestOpenRechecksBackgroundCloseUnderLock(t *testing.T) {
+	p, ports := backgroundClosePlugin(t)
+	err := closeRegisteredInGap(t, p, func() error {
+		return p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0})
+	})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "MAY STILL BE ON") ||
+		!strings.Contains(err.Error(), "not opened") {
+		t.Fatalf("open err = %v, want the background close's MAY STILL BE ON and not opened", err)
+	}
+	if got := ports(); len(got) != 1 || closeCount(got[0]) != 1 || p.device("psu") != nil {
+		t.Fatalf("after the open: ports %d, device open %v", len(got), p.device("psu") != nil)
+	}
+	// Nothing is left pending: a new session opens, and closing it closes it.
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if err := p.CloseDevice(context.Background(), "psu"); err != nil {
+		t.Errorf("close of the new session err = %v, want nil", err)
+	}
+	if got := ports(); len(got) != 2 || closeCount(got[1]) != 1 || p.device("psu") != nil {
+		t.Fatalf("the new session was not closed (ports %d)", len(got))
+	}
+}
+
+func TestCloseRechecksBackgroundCloseUnderLock(t *testing.T) {
+	p, ports := backgroundClosePlugin(t)
+	err := closeRegisteredInGap(t, p, func() error {
+		return p.CloseDevice(context.Background(), "psu")
+	})
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "MAY STILL BE ON") {
+		t.Fatalf("close err = %v, want the background close's MAY STILL BE ON", err)
+	}
+	if n := closeCount(ports()[0]); n != 1 {
+		t.Errorf("first port closed %d times, want 1", n)
+	}
+	// The old result is not left for the next open.
+	if err := p.OpenDevice(context.Background(), "psu", map[string]any{"timeout_ms": 40.0}); err != nil {
+		t.Fatalf("open after the close: %v", err)
+	}
+	if err := p.CloseDevice(context.Background(), "psu"); err != nil {
+		t.Errorf("close of the new session err = %v, want nil", err)
+	}
+	if got := ports(); len(got) != 2 || closeCount(got[1]) != 1 {
+		t.Fatalf("the new session was not closed (ports %d)", len(got))
 	}
 }
 

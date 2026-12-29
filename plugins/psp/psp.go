@@ -69,6 +69,8 @@ type Plugin struct {
 	devs    map[string]*device
 	locks   map[string]*ctxLock      // per-device-id serialisation of Open/Close/Invoke
 	closing map[string]*pendingClose // closes finishing in the background, by device id
+
+	gapHook func() // tests: runs in lockSettled between the pending-close check and the lock
 }
 
 // pendingClose is a CloseDevice whose caller gave up waiting for the id lock.
@@ -560,17 +562,13 @@ func pluginError(err error) error {
 
 // OpenDevice implements pluginsdk.Plugin.
 func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) error {
-	bgErr, err := p.awaitBackgroundClose(ctx, id)
+	l, bgErr, err := p.lockSettled(ctx, id)
 	if err != nil {
 		return err
 	}
 	if bgErr != nil {
 		return status.Errorf(status.Code(bgErr), "psp device %q: the earlier close finished in the background with an error, not opened (open again to continue): %s",
 			id, status.Convert(bgErr).Message())
-	}
-	l := p.idLock(id)
-	if err := l.lock(ctx); err != nil {
-		return status.FromContextError(err).Err()
 	}
 	defer l.Unlock()
 	if p.device(id) != nil {
@@ -596,8 +594,13 @@ func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) 
 
 // CloseDevice implements pluginsdk.Plugin.
 func (p *Plugin) CloseDevice(ctx context.Context, id string) error {
-	bgErr, err := p.awaitBackgroundClose(ctx, id)
+	l, bgErr, err := p.lockSettled(ctx, id)
 	if err != nil {
+		if l != nil {
+			// Do not lose the close when the caller gives up waiting for the
+			// id lock: finish it once the current operation on this id ends.
+			p.startBackgroundClose(id, l)
+		}
 		return err
 	}
 	if bgErr != nil {
@@ -605,22 +608,50 @@ func (p *Plugin) CloseDevice(ctx context.Context, id string) error {
 		// result to this caller.
 		return bgErr
 	}
-	l := p.idLock(id)
-	if err := l.lock(ctx); err != nil {
-		// Do not lose the close when the caller gives up waiting: finish it
-		// once the current operation on this id ends.
-		p.startBackgroundClose(id, l)
-		return status.FromContextError(err).Err()
-	}
 	defer l.Unlock()
 	return p.closeDevice(id)
 }
 
+// lockSettled takes the id lock with no background close of id pending.
+// A pending close is waited for without the lock, since it needs the lock to
+// finish, and its result is returned as bgErr with the lock not held. The
+// check is repeated once the lock is held, because a close can be registered,
+// and even finish, between the first check and the lock; an old close result
+// must never be left behind for a device opened afterwards. On a nil err and
+// nil bgErr the caller holds the lock. When ctx ends while waiting for the
+// lock itself, err is set and l is the id lock (not held); when it ends while
+// waiting for a pending close, l is nil and the close stays pending.
+func (p *Plugin) lockSettled(ctx context.Context, id string) (l *ctxLock, bgErr, err error) {
+	l = p.idLock(id)
+	for {
+		bgErr, err := p.awaitBackgroundClose(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if bgErr != nil {
+			return nil, bgErr, nil
+		}
+		if p.gapHook != nil {
+			p.gapHook()
+		}
+		if err := l.lock(ctx); err != nil {
+			return l, nil, status.FromContextError(err).Err()
+		}
+		p.mu.Lock()
+		pending := p.closing[id] != nil
+		p.mu.Unlock()
+		if !pending {
+			return l, nil, nil
+		}
+		l.Unlock()
+	}
+}
+
 // startBackgroundClose closes the device open now under id once the id lock
 // is free. Only that device is closed: if it was released in the meantime,
-// nothing happens. OpenDevice and CloseDevice wait for a pending close before
-// they take the id lock, so no new device can be opened under id before the
-// result is collected.
+// nothing happens. OpenDevice and CloseDevice take the id lock only with no
+// close pending (lockSettled), so no new device can be opened under id before
+// the result is collected.
 func (p *Plugin) startBackgroundClose(id string, l *ctxLock) {
 	p.mu.Lock()
 	d := p.devs[id]

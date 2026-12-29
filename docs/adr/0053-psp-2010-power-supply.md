@@ -223,7 +223,10 @@ strictly parseable `L` reply.
   the background, closing only the device that was open when it was called.
   The next `CloseDevice` or `OpenDevice` of that id waits for it and returns
   its error (e.g. `MAY STILL BE ON`) to exactly one caller; such an
-  `OpenDevice` opens nothing, and the next one proceeds.
+  `OpenDevice` opens nothing, and the next one proceeds. They check for a
+  pending close again once they hold the id lock, and if one was registered
+  in between they release the lock and wait for it, so an old close result is
+  never left for a device opened afterwards.
 - Any remote command puts the supply in remote mode and locks the front panel.
   Remote mode persists after the port closes and is only released by the
   front-panel `REM` key; the plugin cannot clear it and documents this.
