@@ -892,6 +892,7 @@ func TestBlockedWriteIsBounded(t *testing.T) {
 	t.Run("released write after timeout", func(t *testing.T) {
 		// When the blocked write returns later, the port stays refused for
 		// this device: its bytes may have reached the supply out of order.
+		// The write closes the port itself; the session's close leaves it.
 		gate, release := block(t, "SU 12")
 		sp := &scriptedPort{reply: func(cmd string) string {
 			if cmd == "L" {
@@ -908,11 +909,15 @@ func TestBlockedWriteIsBounded(t *testing.T) {
 			t.Errorf("set_voltage_limit with a blocked SU err = %v, want result unknown", err)
 		}
 		release()
+		waitWritesReturned(t, p, "psu")
 		if _, err := invoke(t, p, "psu", "status", nil); err == nil || !strings.Contains(err.Error(), "close and reopen") {
 			t.Errorf("status after the late write err = %v, want refusal", err)
 		}
 		if err := p.CloseDevice(ctx, "psu"); err != nil {
 			t.Fatal(err)
+		}
+		if n := closeCount(sp); n != 1 {
+			t.Errorf("port closed %d times, want once, by the returned write", n)
 		}
 		sp.mu.Lock()
 		sp.closed = false // the opener hands out the same scripted port again
@@ -925,6 +930,107 @@ func TestBlockedWriteIsBounded(t *testing.T) {
 		}
 		_ = p.CloseDevice(ctx, "psu")
 	})
+
+	t.Run("reopen refused until the write returns", func(t *testing.T) {
+		// A write given up on owns the port until it returns: the closed
+		// session does not close it, and no new session (explicit or a
+		// transient invoke lease) opens the supply in the meantime.
+		gate, release := block(t, "KOE")
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return offStatus
+			}
+			return ""
+		}, writeGate: gate}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := invoke(t, p, "psu", "set_output", map[string]any{"on": true}); err == nil {
+			t.Fatal("set_output with a blocked KOE succeeded")
+		}
+		if err := p.CloseDevice(ctx, "psu"); err != nil {
+			t.Errorf("close err = %v", err)
+		}
+		if n := closeCount(sp); n != 0 {
+			t.Errorf("port closed %d times while its write was blocked, want 0", n)
+		}
+		sp.mu.Lock()
+		before := len(sp.writes)
+		sp.mu.Unlock()
+		err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0})
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "has not returned") {
+			t.Errorf("reopen while the write is blocked err = %v, want Unavailable, has not returned", err)
+		}
+		if _, err := invoke(t, p, "psu", "status", nil); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "has not returned") {
+			t.Errorf("transient status while the write is blocked err = %v, want Unavailable, has not returned", err)
+		}
+		sp.mu.Lock()
+		after := len(sp.writes)
+		sp.mu.Unlock()
+		if after != before {
+			t.Errorf("refused opens wrote %d commands, want none", after-before)
+		}
+		release()
+		waitWritesReturned(t, p, "psu")
+		if n := closeCount(sp); n != 1 {
+			t.Errorf("port closed %d times after the write returned, want once, by the write", n)
+		}
+		sp.mu.Lock()
+		sp.closed = false
+		sp.mu.Unlock()
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatalf("reopen after the write returned: %v", err)
+		}
+		_ = p.CloseDevice(ctx, "psu")
+	})
+
+	t.Run("open whose probe write blocks", func(t *testing.T) {
+		// The probe resynchronises with B first. When that write blocks, the
+		// failed open leaves the port to it, and the supply stays refused.
+		gate, release := block(t, "B")
+		sp := &scriptedPort{reply: func(cmd string) string {
+			if cmd == "L" {
+				return offStatus
+			}
+			return ""
+		}, writeGate: gate}
+		p := pluginWithPort(sp)
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err == nil {
+			t.Fatal("open with a blocked probe write succeeded")
+		}
+		if n := closeCount(sp); n != 0 {
+			t.Errorf("port closed %d times while the probe write was blocked, want 0", n)
+		}
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); !strings.Contains(fmt.Sprint(err), "has not returned") {
+			t.Errorf("second open err = %v, want has not returned", err)
+		}
+		release()
+		waitWritesReturned(t, p, "psu")
+		if n := closeCount(sp); n != 1 {
+			t.Errorf("port closed %d times after the probe write returned, want once", n)
+		}
+		sp.mu.Lock()
+		sp.closed = false
+		sp.mu.Unlock()
+		if err := p.OpenDevice(ctx, "psu", map[string]any{"timeout_ms": 100.0}); err != nil {
+			t.Fatalf("open after the probe write returned: %v", err)
+		}
+		_ = p.CloseDevice(ctx, "psu")
+	})
+}
+
+// waitWritesReturned waits until no write given up on is pending for id.
+func waitWritesReturned(t *testing.T, p *Plugin, id string) {
+	t.Helper()
+	w := p.writeTracker(id)
+	deadline := time.Now().Add(2 * time.Second)
+	for w.hanging.Load() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("abandoned write did not return")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func TestUnknownCapabilityAndDevice(t *testing.T) {

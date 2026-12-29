@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/faronov/hwlab/internal/serialio"
@@ -62,6 +63,20 @@ var errResultUnknown = errors.New(ResultUnknown)
 // does not reliably interrupt, so the plugin stops waiting for it and refuses
 // that port until the device is closed and opened again.
 var errWriteStuck = errors.New("serial write did not complete")
+
+// errWriterPending refuses to open a supply while a write that an earlier
+// session gave up on has not returned: its remaining bytes may still go out,
+// and the port is closed only when it returns.
+var errWriterPending = errors.New("an earlier serial write to this supply has not returned yet")
+
+// writeTracker is shared by every session of one configured supply. It counts
+// writes that were given up on and have not returned. Such a write owns its
+// port: it closes the port itself when it returns, and only then is it
+// uncounted, so a new session cannot open the port while the old write could
+// still reach it or its file descriptor.
+type writeTracker struct {
+	hanging atomic.Int32
+}
 
 func markResultUnknown(err error) error {
 	if err == nil || errors.Is(err, errResultUnknown) {
@@ -145,8 +160,11 @@ type device struct {
 	desynced   bool
 	desyncFrom string
 	// stuck is set when a write did not return within its limit; a write may
-	// still be in flight, so no further command is sent on this port.
+	// still be in flight, so no further command is sent on this port, and
+	// that write closes the port when it returns.
 	stuck error
+	// writes is the supply's tracker of abandoned writes.
+	writes *writeTracker
 
 	mu ctxLock // serialises commands and status exchanges
 }
@@ -158,12 +176,21 @@ func isPtyPath(path string) bool {
 // openDevice connects and probes the line with L. A port that does not answer
 // with a parseable L reply is not a PSP (or the cable/DTR is wrong).
 func openDevice(open Opener, e Entry, opts options) (*device, error) {
-	return openDeviceContext(context.Background(), open, e, opts)
+	return openDeviceContext(context.Background(), open, e, opts, &writeTracker{})
 }
 
-func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) (*device, error) {
+// openDeviceContext opens and probes the supply. writes is the supply's
+// tracker of abandoned writes; the open is refused while one has not
+// returned.
+func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options, writes *writeTracker) (*device, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if writes == nil {
+		writes = &writeTracker{}
+	}
+	if n := writes.hanging.Load(); n > 0 {
+		return nil, fmt.Errorf("%w (%d pending); the port is closed when it returns, open again then", errWriterPending, n)
 	}
 	dtr := opts.dtr
 	e.openDTR = &dtr
@@ -199,6 +226,7 @@ func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) 
 		rating:     opts.profile,
 		timeout:    opts.timeout,
 		offOnClose: opts.offOnClose,
+		writes:     writes,
 		// A late reply to an exchange that an earlier session abandoned (a
 		// transient invoke lease, a failed open probe, another process) can
 		// still arrive on this link. Start out of step, so the probe
@@ -227,7 +255,9 @@ func openDeviceContext(ctx context.Context, open Opener, e Entry, opts options) 
 			}
 		}
 	}
-	_ = port.Close()
+	if d.stuck == nil {
+		_ = port.Close()
+	} // else the probe's abandoned write closes the port when it returns
 	return nil, fmt.Errorf("probe with L failed (want a GW Instek PSP on %s at %d 8N1; use a GTL-232A-type cable with DTR wired to pin 4, and check permissions): %w", opts.path, opts.baud, probeErr)
 }
 
@@ -459,7 +489,8 @@ func (d *device) writeOutputOffLocked(ctx context.Context) error {
 // timeout or until ctx's deadline, whichever comes first, so a blocked write
 // cannot outlive a bounded caller such as the failed-KOE rollback. A write that
 // does not return in time counts as sent (result unknown) and leaves the port
-// unusable for this device.
+// unusable for this device; the abandoned write closes the port when it
+// returns, and until then the supply cannot be opened again.
 func (d *device) rawWriteLocked(ctx context.Context, command string) error {
 	if d.stuck != nil {
 		return fmt.Errorf("port not used after an earlier write did not complete; close and reopen the device: %w", d.stuck)
@@ -481,24 +512,40 @@ func (d *device) rawWriteLocked(ctx context.Context, command string) error {
 		err error
 	}
 	done := make(chan result, 1)
-	port := d.port
+	if d.writes == nil {
+		d.writes = &writeTracker{} // a device built without a supply's tracker
+	}
+	port, writes := d.port, d.writes
+	// settled is set by the write or by the timeout, whichever is first. A
+	// write that finds it already set was given up on: nobody uses the port
+	// any more, so the write closes it.
+	var settled atomic.Bool
+	writes.hanging.Add(1)
 	go func() {
 		n, _, err := serialio.WriteAll(port, []byte(command))
+		if !settled.CompareAndSwap(false, true) {
+			_ = port.Close()
+		}
+		writes.hanging.Add(-1)
 		done <- result{n, err}
 	}()
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
+	var r result
 	select {
-	case r := <-done:
-		if r.err != nil {
-			return &writeError{sent: r.n > 0, err: fmt.Errorf("write command (%d of %d bytes): %w", r.n, len(command), r.err)}
-		}
-		return nil
+	case r = <-done:
 	case <-timer.C:
-		d.stuck = fmt.Errorf("%w: %q not written within %s", errWriteStuck, strings.TrimSpace(command), limit)
-		d.markDesynced(command)
-		return &writeError{sent: true, err: d.stuck}
+		if settled.CompareAndSwap(false, true) {
+			d.stuck = fmt.Errorf("%w: %q not written within %s", errWriteStuck, strings.TrimSpace(command), limit)
+			d.markDesynced(command)
+			return &writeError{sent: true, err: d.stuck}
+		}
+		r = <-done // the write returned just in time
 	}
+	if r.err != nil {
+		return &writeError{sent: r.n > 0, err: fmt.Errorf("write command (%d of %d bytes): %w", r.n, len(command), r.err)}
+	}
+	return nil
 }
 
 func (d *device) markDesynced(command string) {
@@ -677,7 +724,8 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 // close sends KOD first only when the device was opened with off_on_close.
 // A plain transient invoke never sets that option, so an explicit set_output
-// survives the end of the call.
+// survives the end of the call. The port of a write that was given up on is
+// left to that write, which closes it when it returns.
 func (d *device) close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -686,6 +734,9 @@ func (d *device) close() error {
 		if _, err := d.setOutputLocked(context.Background(), false); err != nil {
 			offErr = fmt.Errorf("off_on_close: output off not confirmed (MAY STILL BE ON): %w", err)
 		}
+	}
+	if d.stuck != nil {
+		return offErr
 	}
 	closeErr = d.port.Close()
 	if closeErr != nil {

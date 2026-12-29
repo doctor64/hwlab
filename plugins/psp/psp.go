@@ -69,6 +69,7 @@ type Plugin struct {
 	devs    map[string]*device
 	locks   map[string]*ctxLock      // per-device-id serialisation of Open/Close/Invoke
 	closing map[string]*pendingClose // closes finishing in the background, by device id
+	writes  map[string]*writeTracker // abandoned serial writes, by device id
 
 	gapHook func() // tests: runs in lockSettled between the pending-close check and the lock
 }
@@ -197,6 +198,23 @@ func (p *Plugin) idLock(id string) *ctxLock {
 		p.locks[id] = l
 	}
 	return l
+}
+
+// writeTracker returns the tracker of abandoned writes for one configured
+// device id. It outlives every session of the id, so a write that a closed
+// session gave up on still keeps the next one from opening the port.
+func (p *Plugin) writeTracker(id string) *writeTracker {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.writes == nil {
+		p.writes = map[string]*writeTracker{}
+	}
+	w := p.writes[id]
+	if w == nil {
+		w = &writeTracker{}
+		p.writes[id] = w
+	}
+	return w
 }
 
 func defaultOpen(e Entry, path string, baud int) (Port, error) {
@@ -582,7 +600,7 @@ func (p *Plugin) OpenDevice(ctx context.Context, id string, cfg map[string]any) 
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	d, err := openDeviceContext(ctx, p.open, e, opts)
+	d, err := openDeviceContext(ctx, p.open, e, opts, p.writeTracker(id))
 	if err != nil {
 		return pluginError(err)
 	}
@@ -733,7 +751,7 @@ func (p *Plugin) leaseLocked(ctx context.Context, id string) (*device, func(), e
 	if err != nil {
 		return nil, nil, err
 	}
-	d, err := openDeviceContext(ctx, p.open, e, defaultOptions(e))
+	d, err := openDeviceContext(ctx, p.open, e, defaultOptions(e), p.writeTracker(id))
 	if err != nil {
 		return nil, nil, pluginError(err)
 	}

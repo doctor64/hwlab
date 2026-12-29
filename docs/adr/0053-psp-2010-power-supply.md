@@ -211,9 +211,14 @@ strictly parseable `L` reply.
   a plain blocking system call that closing the port does not reliably
   interrupt, so the plugin stops waiting rather than cancelling it: the write
   counts as sent (`SENT_RESULT_UNKNOWN`; a rollback `KOD` that does not return
-  reports `MAY STILL BE ON`), and the device sends nothing more on that port
-  until it is closed and opened again, because the bytes may still reach the
-  supply later.
+  reports `MAY STILL BE ON`), and the device sends nothing more on that port,
+  because the bytes may still reach the supply later. The write that was
+  given up on owns the port from then on: closing the session (or a failed
+  open whose probe write blocked) leaves the port to it, and it closes the
+  port itself when it returns, as in the PPK2 plugin. Until then the supply
+  cannot be opened again, explicitly or by a transient invoke lease
+  (`Unavailable`), so a new session never shares the port, or a reused file
+  descriptor, with the old write.
 - Operations for each configured device id are serialized across
   `OpenDevice`/`CloseDevice`/`Invoke`, including transient invoke leases, so
   two concurrent invokes on an unopened device cannot open the same serial port

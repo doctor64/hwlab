@@ -1,9 +1,35 @@
-# GW Instek PSP-2010 hardware results — 2026-12-25 to 2026-12-28
+# GW Instek PSP-2010 hardware results — 2026-12-25 to 2026-12-29
 
 One PSP unit was exercised over a Prolific USB-RS232 adapter on `/dev/ttyUSB0`
-(on `/dev/ttyUSB1` on 2026-12-28; DTR asserted at 2400 8N1). The protocol has no model/ID query, so the model is
+(on `/dev/ttyUSB1` on 2026-12-28 and `/dev/ttyUSB2` on 2026-12-29; DTR asserted at 2400 8N1). The protocol has no model/ID query, so the model is
 the bench PSP-2010 identified by the operator; serial numbers and host/kernel
 details are not recorded here.
+
+## Rerun on `/dev/ttyUSB2` (2026-12-29)
+
+After an abandoned write began owning its port (it closes the port when it
+returns, and the supply cannot be opened again until then), the read-only run
+and the non-interactive output run were repeated from the working tree
+(commit `0226864` plus that change), with the steps 1 and 2 commands below
+and `HWLAB_PSP_HOSTS=psu=/dev/ttyUSB2`. The supply was on the same Prolific
+adapter, now enumerated as `/dev/ttyUSB2`.
+
+- **Read-only run** (9.7 s): `StatusOnly`, `ResponseFormat` (A format) and
+  `9600Baud` passed, plus the fake fidelity test. The failed 9600 probe closed
+  its own port and the 2400 open that followed worked. Initial status
+  `V05.00A0.000W000.0U05I0.10P001F000010`.
+- **Output run** (91.9 s): all 10 non-interactive tests other than `EEP`
+  passed, plus the fake fidelity test. Status latency 278–294 ms over 8
+  queries; `KOE` visible after about 293 ms, `KOD` confirmed after about
+  781 ms plus a query; `KF` visible after the 700 ms settle (977 ms with the
+  query). Coupling, boundary setpoints (`SIM` 9.99 A / 199 W, `SPM` 9.95 A /
+  199 W, `SP 200` unchanged, `SI 10.00` 9.99 A / 200 W), DTR dependency and
+  offsets `B110/D50` matched the 2026-12-28 run.
+
+Every command went through the new write path and none timed out, so the
+hand-off of the port to an abandoned write is covered by unit tests only.
+Final state unchanged: output off, `V05.00/U05/I0.10/P001` live (saved
+settings untouched; `EEP` was not run).
 
 ## Rerun on `/dev/ttyUSB1` (2026-12-28)
 
@@ -336,7 +362,8 @@ HWLAB_PSP_TEST_EEP=1 \
   late-reply resync), entry model/port validation, PrepareConfig/config
   confirmation through the core, canceled lock waits, second-open refusal,
   persistent fake state, a write that never returns (bounded wait, port
-  refused afterwards), and the interactive unplug/replug and format-switch
+  refused afterwards, the write closing the port and the supply refused
+  until it returns), and the interactive unplug/replug and format-switch
   probes were not rerun on hardware with the updated plugin (the EEP
   power-cycle probe was rerun on 2026-12-28) (the follow-up 2026-12-26 `set_voltage` probe above
   covers that readback logic).
