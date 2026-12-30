@@ -37,6 +37,38 @@ func TestRegistryHasNoOverclaim(t *testing.T) {
 	}
 }
 
+// The PSP hardware run predates the later review-hardening code. Keep the
+// recorded instrument observations separate from the plugin revision/evidence.
+func TestPSPRegistrySeparatesInstrumentAndPluginHardening(t *testing.T) {
+	e, ok := Lookup("psp")
+	if !ok {
+		t.Fatal("psp missing")
+	}
+	b := e.Backends[0]
+	if b.Validation != ValHardwarePartial || b.Fixture != FixtureSynthetic || b.Cgo != "no" {
+		t.Fatalf("%+v", b)
+	}
+	verified := strings.Join(b.Verified, "\n")
+	for _, want := range []string{"recorded hardware run on 2026-12-25", "before the later review-hardening changes", "follow-up hardware probe on 2026-12-26", "updated-plugin hardware rerun on 2026-12-27"} {
+		if !strings.Contains(verified, want) {
+			t.Errorf("verified evidence must say %q", want)
+		}
+	}
+	if unverified := strings.Join(b.Unverified, "\n"); !strings.Contains(unverified, "failure-path and configuration hardening paths were not induced") {
+		t.Error("unverified must list the later hardening paths not exercised on hardware")
+	}
+	if gaps := strings.Join(b.Gaps, "\n"); !strings.Contains(gaps, "software-only evidence, not hardware validation") {
+		t.Error("gaps must distinguish software tests from hardware validation")
+	}
+	for _, c := range b.Capabilities {
+		for _, pluginClaim := range []string{"verified with bounded status", "set_output verifies", "off_on_close verifies", "MAY STILL BE ON"} {
+			if strings.Contains(c.Evidence, pluginClaim) {
+				t.Errorf("capability %q mixes plugin evidence %q into instrument observations", c.Name, pluginClaim)
+			}
+		}
+	}
+}
+
 // Tektronix has hardware evidence on one DPO2024B, but the Rigol and Siglent
 // profiles share the SCPI plugin and must stay simulator-only: removing scpi
 // from the generic overclaim list must not let them claim hardware validation.

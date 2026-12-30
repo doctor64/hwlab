@@ -13,6 +13,7 @@ import (
 	"github.com/faronov/hwlab/internal/apperr"
 	"github.com/faronov/hwlab/internal/usb"
 	pluginv1 "github.com/faronov/hwlab/pkg/api/pluginv1"
+	"github.com/faronov/hwlab/pkg/pluginsdk"
 )
 
 // ErrLost is returned when the connection to a plugin broke although its
@@ -30,7 +31,8 @@ func Invoke(ctx context.Context, b Backend, req *pluginv1.InvokeRequest, dangero
 }
 
 // Outcome turns the error of a dangerous call that got no orderly answer (the
-// plugin crashed, the connection or the device was lost, the call was cut off)
+// plugin crashed, the connection or the device was lost, the call was cut off,
+// or the plugin reported that a command was sent but its result is unknown)
 // into UNKNOWN_OUTCOME: the hardware may have been changed in part, so
 // repeating the call is not a remedy. Other errors pass unchanged.
 func Outcome(ctx context.Context, dangerous bool, call string, err error) error {
@@ -41,6 +43,8 @@ func Outcome(ctx context.Context, dangerous bool, call string, err error) error 
 	switch {
 	case errors.Is(err, ErrCrashed), errors.Is(err, ErrLost), strings.Contains(err.Error(), "plugin panic:"):
 		why = "the plugin died during it"
+	case resultUnknown(err):
+		why = "a command was sent and its result is unknown"
 	case ctx.Err() != nil, cutOff(ctx, err):
 		why = "it was cut off"
 	case deviceGone(err):
@@ -79,4 +83,19 @@ func deviceGone(err error) bool {
 	}
 	st, ok := status.FromError(err)
 	return ok && (strings.Contains(st.Message(), "DEVICE_GONE") || strings.Contains(st.Message(), usb.ErrDisconnected.Error()))
+}
+
+// resultUnknown matches the marker serial protocols use when a command may
+// have reached the device but no confirmation arrived. The marker counts only
+// at the start of the plugin's status message: further in, it may be text
+// the plugin merely quotes, such as a refused argument, and a refusal sent
+// nothing.
+func resultUnknown(err error) bool {
+	// The status of the plugin's answer itself: status.FromError would give
+	// the whole text of an error that wraps it as the message.
+	var se interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &se) {
+		return strings.HasPrefix(se.GRPCStatus().Message(), pluginsdk.ResultUnknown)
+	}
+	return strings.HasPrefix(err.Error(), pluginsdk.ResultUnknown)
 }
